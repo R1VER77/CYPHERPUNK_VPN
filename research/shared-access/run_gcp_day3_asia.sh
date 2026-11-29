@@ -31,7 +31,7 @@ echo "=== 1. Stop cypherpunk-build to free vCPU quota ==="
 echo "=== 2. Create disposable Debian 13 VM $VM ($ZONE, IAP-only, no service account) ==="
 "$GCLOUD" compute instances create "$VM" \
   --project="$PROJECT" --zone="$ZONE" \
-  --machine-type=e2-standard-4 \
+  --machine-type=n2-standard-4 \
   --image-family=debian-13 --image-project=debian-cloud \
   --boot-disk-size=40GB \
   --tags=wayqo-test-ssh \
@@ -50,8 +50,8 @@ TARBALL="/tmp/cpvpn-day3-src.tar.gz"
 git -C "$ROOT" archive --format=tar.gz -o "$TARBALL" HEAD
 "$GCLOUD" compute scp "$TARBALL" "$VM:/tmp/cpvpn-src.tar.gz" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
 rm -f "$TARBALL"
-KP_BIN_LOCAL="${KP_BIN_LOCAL:-/home/debian/vm/advanced-vpn/katzenpost/bin}"
-if [ -x "$KP_BIN_LOCAL/kpclientd" ]; then
+KP_BIN_LOCAL="${KP_BIN_LOCAL:-}"
+if [ -n "$KP_BIN_LOCAL" ] && [ -x "$KP_BIN_LOCAL/kpclientd" ]; then
   tar -C "$KP_BIN_LOCAL" -czf /tmp/kp-bin.tar.gz .
   "$GCLOUD" compute scp /tmp/kp-bin.tar.gz "$VM:/tmp/kp-bin.tar.gz" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
   rm -f /tmp/kp-bin.tar.gz
@@ -67,7 +67,7 @@ sudo docker run --rm --privileged \
   -v /tmp/repo/tools:/lab/tools:ro \
   -v /tmp/trial-asia:/out \
   cpvpn-mixlab:2 \
-  python3 /lab/tools/mix_lab.py --bin /kp/bin --out /out --profile timing-margin --seed "$SEED_ARG" --baseline-seconds 300
+  python3 /lab/tools/mix_lab.py --bin /kp/bin --out /out --profile timing-margin --seed "$SEED_ARG" --mix-seconds 1200 --baseline-seconds 300
 python3 /tmp/repo/tools/mix_holdout.py /tmp/trial-asia --out /tmp/SHARED_ACCESS_GCP_ASIA_20261128.json --require-margin
 sudo rm -rf /tmp/trial-asia /tmp/kp-bin /tmp/repo /tmp/cpvpn-src.tar.gz /tmp/kp-bin.tar.gz
 RUNEOF

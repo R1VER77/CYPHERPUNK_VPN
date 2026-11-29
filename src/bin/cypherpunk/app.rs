@@ -366,7 +366,7 @@ impl App {
     pub fn draw(&self, f: &mut Frame, now: Instant) {
         let area = f.area();
         f.buffer_mut().set_style(area, self.theme.surface());
-        let show_logo = area.width >= 72 && area.height >= 26;
+        let show_logo = area.width >= 72 && area.height >= 34;
         let header = self.header_lines(show_logo);
         let inner_width = header.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
         let box_width = (inner_width + 2).min(area.width);
@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn tall_terminal_renders_ascii_wordmark_inside_header_box() {
         let app = App::new(Theme::plain(), true, header());
-        let rendered = screen(&app, 100, 30).join("\n");
+        let rendered = screen(&app, 100, 36).join("\n");
         assert!(rendered.contains(r"/____/_/"), "{rendered}");
         assert!(rendered.contains(">_ CYPHERPUNK VPN"), "{rendered}");
     }

@@ -89,7 +89,7 @@ def sign(state: Path, lanes: dict, carry=(), now=None, passphrase_fn=None) -> di
     protection = json.loads(read_private(state / "protection.json"))
     mode = protection.get("mode")
     if mode not in ("nitrokey", "vault-vm"):
-        raise ValueError("sessions are signed only on a nitrokey or vault-vm protected device")
+        raise ValueError("sessions are signed only on a hardware-protected device or vault-vm protected device")
     if not lanes or not set(lanes) <= {"outer", "middle", "inner"}:
         raise ValueError("a session names the device's layers")
     now = int(time.time() if now is None else now)
