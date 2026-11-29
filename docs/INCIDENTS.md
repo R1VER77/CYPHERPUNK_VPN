@@ -7,6 +7,23 @@ private vulnerability reporting (see [SECURITY.md](../SECURITY.md)).
 
 ## Open
 
+### Transitive `glib` unsoundness advisory, not fixable at this Tauri major (found 29 Nov 2026)
+- **What:** GitHub advisory on the default branch — unsoundness in the `Iterator` and
+  `DoubleEndedIterator` impls for `glib::VariantStrIter`, affecting `glib >= 0.15.0, < 0.20.0`.
+  `apps/cypherpunk-vpn/src-tauri/Cargo.lock` pins `glib 0.18.5` (moderate).
+- **Reachability:** `VariantStrIter` is not referenced anywhere in this repository. The crate
+  is pulled in transitively by the gtk-rs 0.18 stack that Tauri 2.12 requires on Linux
+  (`atk`, `cairo-rs`, `gdk`, `gdk-pixbuf`, `gdkx11`, `gio`, `gtk`, `javascriptcore-rs`,
+  `libappindicator`, `pango`, `soup3`, `webkit2gtk`).
+- **Why it is not patched:** the first patched version, `0.20.0`, is semver-incompatible with
+  every one of those dependents, so `glib` cannot be bumped in isolation; it needs the whole
+  gtk-rs stack to move, which in turn needs a Tauri release that depends on it. Pinning or
+  patching `glib` alone would not build.
+- **Not affected:** the Rust client, relay, exit and DNS binaries, and every CLI and daemon
+  path — none links the GUI's GTK/WebKit stack. This is desktop-GUI-only.
+- **Status:** accepted and tracked, not silently dismissed. Re-check whenever Tauri's Linux
+  backend adopts gtk-rs 0.20.
+
 ### Website fingerprinting leaks on a busy CPU (found 13–14 Nov 2026)
 - **What:** with the browser and the client's data plane on the same CPU cores, as on most
   laptops, k-FP recognised 81% of 20 real websites through the `fast` class (chance 5%;

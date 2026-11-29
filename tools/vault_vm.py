@@ -492,6 +492,9 @@ def evaluate_tiers(env: SecurityEnvironment) -> dict:
         "custom_defaults": default_cypherpunk_custom(),
         "custom_schema": custom_schema_copy(),
         "jitter_bounds_us": [CYPHERPUNK_JITTER_MIN_US, CYPHERPUNK_JITTER_MAX_US],
+        # Shipped so a caller can preview the same warning this module would raise
+        # instead of hardcoding the threshold.
+        "jitter_warn_below_us": CYPHERPUNK_JITTER_WARN_BELOW_US,
     }
     recommended = "cypherpunk" if cypherpunk["available"] else ("advanced" if advanced["available"] else "basic")
     return {
@@ -505,6 +508,9 @@ def evaluate_tiers(env: SecurityEnvironment) -> dict:
             "signing_vm_configured": env.signing_vm_configured,
         },
         "tiers": [basic, advanced, cypherpunk],
+        # Shipped so callers can render how each layer is enforced from one source
+        # instead of keeping their own copy of the wording.
+        "enforcement_notes": dict(ENFORCEMENT_NOTES),
     }
 
 

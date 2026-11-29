@@ -81,10 +81,16 @@ export const operator = {
   agreementState: (version: string) => helper<{ schema: 1; accepted: boolean }>('operator_agreement', { command: 'state', version }),
   acceptAgreement: (version: string) => helper<{ schema: 1; accepted: boolean }>('operator_agreement', { command: 'accept', version }),
   securityLevelState: () => helper<SecurityLevelState>('operator_security_level_state'),
-  selectSecurityLevel: (mode: SecurityModeId, custom: CypherpunkCustomSettings | null = null) =>
+  selectSecurityLevel: (
+    mode: SecurityModeId,
+    custom: CypherpunkCustomSettings | null = null,
+    acknowledged = false,
+  ) =>
     helper<SecurityLevelState>('operator_security_level_select', {
       mode,
       custom: mode === 'cypherpunk' && custom ? JSON.stringify(custom) : null,
+      // The helper refuses to persist a relaxed configuration without this.
+      acknowledged,
     }),
   quit: () => invoke<void>('quit_app'),
 }

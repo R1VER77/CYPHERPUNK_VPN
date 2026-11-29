@@ -361,14 +361,30 @@ class DesktopSetup(unittest.TestCase):
             self.assertEqual(r_basic["saved"]["mode"], "basic")
             self.assertEqual(os.stat(desktop_setup.security_mode_path()).st_mode & 0o777, 0o600)
 
+            # A relaxed configuration raises warnings, and saving one without
+            # acknowledging them is refused on this path too - the GUI's checkbox used to
+            # be the only thing asking, and it governed nothing below it.
+            with self.assertRaises(desktop_setup.Refused) as unacked:
+                desktop_setup.security_level_select(
+                    "cypherpunk",
+                    io.StringIO(json.dumps({"hop_topology": "two_hop_pinned"})),
+                )
+            self.assertEqual(str(unacked.exception), "warnings_not_acknowledged")
+
             # Select Cypherpunk mode with bounded relaxation -> saved with warnings
             r_cp = desktop_setup.security_level_select(
                 "cypherpunk",
                 io.StringIO(json.dumps({"hop_topology": "two_hop_pinned"})),
+                acknowledged=True,
             )
             self.assertEqual(r_cp["saved"]["mode"], "cypherpunk")
             self.assertEqual(r_cp["saved"]["utmost_layers_active"], 4)
             self.assertGreaterEqual(len(r_cp["saved"]["warnings"]), 2)
+            self.assertTrue(r_cp["saved"]["acknowledged"])
+            # Every layer says how it is enforced, so the app never presents a recorded
+            # setting as an applied one.
+            self.assertEqual(set(r_cp["saved"]["enforcement"]), set(vault_vm.CYPHERPUNK_CUSTOM_SCHEMA))
+            self.assertEqual(r_cp["saved"]["enforcement"]["cover_defense"], "recorded_only")
 
             # Attempting to weaken below Advanced mode fails closed
             with self.assertRaises(desktop_setup.Refused):
@@ -376,6 +392,115 @@ class DesktopSetup(unittest.TestCase):
                     "cypherpunk",
                     io.StringIO(json.dumps({"hop_topology": "single_hop"})),
                 )
+
+            # An unrelaxed Cypherpunk configuration raises nothing, so it needs no
+            # acknowledgement and is not recorded as having one.
+            r_max = desktop_setup.security_level_select("cypherpunk", io.StringIO("{}"))
+            self.assertEqual(r_max["saved"]["warnings"], [])
+            self.assertFalse(r_max["saved"]["acknowledged"])
+            self.assertEqual(r_max["saved"]["utmost_layers_active"], len(vault_vm.CYPHERPUNK_CUSTOM_SCHEMA))
+
+            # `select` with no mode is refused rather than normalizing None.
+            with self.assertRaises(desktop_setup.Refused):
+                desktop_setup.security_level_select(None)
+
+    def test_a_saved_mode_is_rechecked_against_the_hardware_present_now(self):
+        import vault_vm
+
+        env_full = vault_vm.SecurityEnvironment(
+            hardware_keys=("Nitrokey 3",),
+            tpm2_usable=True,
+            qubes_available=False,
+            kvm_available=True,
+            signing_vm_configured=True,
+        )
+        bare = vault_vm.SecurityEnvironment(
+            hardware_keys=(),
+            tpm2_usable=False,
+            qubes_available=False,
+            kvm_available=False,
+            signing_vm_configured=False,
+        )
+        with mock.patch.object(vault_vm, "detect_security_environment", return_value=env_full):
+            desktop_setup.security_level_select("cypherpunk", io.StringIO("{}"))
+            self.assertTrue(desktop_setup.security_level_state()["saved"]["available"])
+        # Same file, token unplugged: the mode is still what was chosen, but the app is
+        # told it is no longer satisfied instead of being handed a reachable-looking tier.
+        with mock.patch.object(vault_vm, "detect_security_environment", return_value=bare):
+            st = desktop_setup.security_level_state()
+            self.assertEqual(st["saved"]["mode"], "cypherpunk")
+            self.assertFalse(st["saved"]["available"])
+            self.assertTrue(st["saved"]["missing"])
+            self.assertEqual(st["recommended"], "basic")
+
+    def test_an_unreadable_saved_mode_is_reported_not_silently_dropped(self):
+        import vault_vm
+
+        env = vault_vm.SecurityEnvironment(
+            hardware_keys=("Nitrokey 3",),
+            tpm2_usable=True,
+            qubes_available=False,
+            kvm_available=True,
+            signing_vm_configured=True,
+        )
+        path = desktop_setup.security_mode_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cases = (
+            ("{ truncated", "unreadable_security_mode"),
+            (json.dumps({"schema": 99, "mode": "basic"}), "malformed_security_mode"),
+            (json.dumps({"schema": 1, "mode": 7}), "malformed_security_mode"),
+            (json.dumps({"schema": 1, "mode": "nonsense"}), "rejected_security_mode"),
+            (
+                json.dumps({"schema": 1, "mode": "cypherpunk", "custom": {"hop_topology": "single_hop"}}),
+                "rejected_security_mode",
+            ),
+        )
+        with mock.patch.object(vault_vm, "detect_security_environment", return_value=env):
+            for text, want in cases:
+                path.write_text(text)
+                st = desktop_setup.security_level_state()
+                self.assertIsNone(st["saved"], text)
+                self.assertIsNotNone(st["saved_error"], text)
+                self.assertTrue(st["saved_error"].startswith(want), (text, st["saved_error"]))
+
+    def test_the_enforced_mode_is_read_from_the_enrolled_profile_not_this_users_pick(self):
+        import vault_vm
+
+        env = vault_vm.SecurityEnvironment(
+            hardware_keys=("Nitrokey 3",),
+            tpm2_usable=True,
+            qubes_available=False,
+            kvm_available=True,
+            signing_vm_configured=True,
+        )
+        enrolled = Path(self.home) / "enrolled-preferences.json"
+        with (
+            mock.patch.object(vault_vm, "detect_security_environment", return_value=env),
+            mock.patch.object(desktop_setup, "ENROLLED_PREFERENCES", enrolled),
+        ):
+            # Nothing enrolled: unknown, not "none".
+            desktop_setup.security_level_select("cypherpunk", io.StringIO("{}"))
+            st = desktop_setup.security_level_state()
+            self.assertIsNone(st["effective"])
+            self.assertIsNone(st["effective_matches_saved"])
+
+            # Enrolled with a different mode: the divergence is reported rather than
+            # each side quietly claiming to be the current one.
+            enrolled.write_text(json.dumps({"security_level": "advanced", "protection_mode": "nitrokey"}))
+            st = desktop_setup.security_level_state()
+            self.assertEqual(st["effective"]["mode"], "advanced")
+            self.assertFalse(st["effective_matches_saved"])
+
+            # Agreement, including through a legacy alias.
+            enrolled.write_text(json.dumps({"security_level": "safest", "protection_mode": "nitrokey"}))
+            st = desktop_setup.security_level_state()
+            self.assertEqual(st["effective"]["mode"], "cypherpunk")
+            self.assertTrue(st["effective_matches_saved"])
+
+            # A garbled enrolled file is unknown, never an enforced mode.
+            for bad in ("{ truncated", json.dumps({"security_level": "nonsense"}), json.dumps([])):
+                enrolled.write_text(bad)
+                self.assertIsNone(desktop_setup.security_level_state()["effective"], bad)
 
 
 if __name__ == "__main__":

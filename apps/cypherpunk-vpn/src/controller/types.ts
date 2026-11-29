@@ -253,7 +253,9 @@ export interface CypherpunkCustomSettings {
   signer_isolation: 'hardware_vm' | 'hardware_local'
   cover_defense: 'wire_clock_strict' | 'daita_constant_rate'
   hop_topology: 'multi_hop_bridge' | 'two_hop_pinned'
-  dns_time: 'multi_dot_pq_strict_nts' | 'multi_dot_pq'
+  // Authenticated time (RFC 8915 NTS) is not implemented anywhere in the tree, so the
+  // option that claimed it was removed; this knob is DNS privacy only.
+  dns_time: 'multi_dot_pq_pinned' | 'multi_dot_pq'
   app_containment: 'ephemeral_browser_wipe' | 'isolated_netns'
   wire_clock_jitter_us: number
 }
@@ -264,9 +266,13 @@ export interface CypherpunkOptionSpec {
   warning: string | null
 }
 
+export type LayerEnforcement = 'applied' | 'verified_against_profile' | 'recorded_only'
+
 export interface CypherpunkKnobSpec {
   label: string
   default: string
+  /** How the connect path treats this layer: applied, checked against the signed profile, or recorded only. */
+  enforcement: LayerEnforcement
   options: Record<string, CypherpunkOptionSpec>
 }
 
@@ -285,15 +291,29 @@ export interface SecurityTier {
   custom_defaults?: CypherpunkCustomSettings
   custom_schema?: Record<string, CypherpunkKnobSpec>
   jitter_bounds_us?: [number, number]
+  jitter_warn_below_us?: number
 }
 
 export interface SavedSecurityMode {
   mode: SecurityModeId
   custom: CypherpunkCustomSettings | null
   warnings: string[]
+  enforcement: Record<string, LayerEnforcement>
   utmost_layers_active: number | null
   utmost_layers_total: number | null
+  /** Whether the warnings this configuration raises were acknowledged when it was saved. */
+  acknowledged: boolean
   saved_at: string | null
+  /** Re-checked against the hardware present now, not the hardware present when it was saved. */
+  available: boolean
+  missing: string[]
+}
+
+/** The mode the daemons will actually enforce, from the root-owned enrolled profile. */
+export interface EffectiveSecurityMode {
+  mode: SecurityModeId
+  protection_mode: string | null
+  custom: CypherpunkCustomSettings | null
 }
 
 export interface SecurityLevelState {
@@ -308,5 +328,10 @@ export interface SecurityLevelState {
     signing_vm_configured: boolean
   }
   tiers: SecurityTier[]
+  enforcement_notes: Record<LayerEnforcement, string>
   saved: SavedSecurityMode | null
+  /** Why a saved mode could not be read back (tampered, truncated or no longer valid). */
+  saved_error: string | null
+  effective: EffectiveSecurityMode | null
+  effective_matches_saved: boolean | null
 }

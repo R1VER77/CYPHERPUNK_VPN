@@ -216,14 +216,17 @@ async fn operator_security_level_state() -> Result<String, String> {
 }
 
 /// Persist Basic, Advanced, or Cypherpunk mode (with optional bounded Cypherpunk custom JSON).
+/// `acknowledged` must be true to save a configuration that raises relaxation warnings.
 #[tauri::command]
 async fn operator_security_level_select(
     mode: String,
     custom: Option<String>,
+    acknowledged: Option<bool>,
 ) -> Result<String, String> {
     operator::security_mode(&mode)?;
+    let acknowledged = acknowledged.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        operator::security_level_select(&mode, custom.as_deref())
+        operator::security_level_select(&mode, custom.as_deref(), acknowledged)
     })
     .await
     .map_err(|_| "helper_unavailable")?

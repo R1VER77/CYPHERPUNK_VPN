@@ -8,6 +8,8 @@
     cpvpn-desktop export                save the device request (stdin) to Documents
     cpvpn-desktop signin SERVER         renew the cloud sign-in a recorded server uses (browser)
     cpvpn-desktop agreement state|accept VERSION   the first-launch agreement (local file only)
+    cpvpn-desktop security-level state            detected hardware, the three modes, the saved pick
+    cpvpn-desktop security-level select MODE [--custom-stdin] [--acknowledge]
     cpvpn-desktop assist [--no-model]     why the last build failed, and the fixes on offer
     cpvpn-desktop fix ACTION [SERVER]     run one fix the last failure offers (fixed commands)
 
@@ -125,36 +127,117 @@ def security_mode_path():
     return config_dir() / "security-mode.json"
 
 
+# The mode this helper writes is a *preference*: it is owned by the signed-in user and
+# this helper never runs as root. What is actually enforced at connect time is the
+# `security_level` in the root-owned enrolled preferences, which `apply_security_mode`
+# in cypherpunkctl reads. The two used to be written independently with neither reading
+# the other, so the app and the CLI could report different current modes with nothing
+# saying which one the daemons would obey. The enrolled file is the single source of
+# truth for enforcement; this one records what the person picked in the app.
+ENROLLED_PREFERENCES = Path("/etc/cypherpunk-vpn/enrolled/preferences.json")
+
+
+def effective_security_mode():
+    """The mode the daemons will actually enforce, read from the root-owned enrolled profile.
+
+    Returns None when nothing is enrolled, when no mode has been selected, or when this
+    user cannot read the operator-owned file - all three are "unknown", not "none", and
+    the caller must not present them as an enforced mode.
+    """
+    try:
+        raw = json.loads(ENROLLED_PREFERENCES.read_text())
+    except (FileNotFoundError, PermissionError, NotADirectoryError, ValueError):
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("security_level"), str):
+        return None
+    import vault_vm
+
+    try:
+        mode = vault_vm.normalize_tier_id(raw["security_level"])
+    except vault_vm.VaultVmError:
+        return None
+    return dict(
+        mode=mode,
+        protection_mode=raw.get("protection_mode"),
+        custom=raw.get("cypherpunk_custom") if mode == "cypherpunk" else None,
+    )
+
+
 def security_level_state():
-    """Detect hardware keys / VM isolation and return Basic, Advanced, and Cypherpunk mode status."""
+    """Detect hardware keys / VM isolation and return Basic, Advanced, and Cypherpunk mode status.
+
+    A saved mode is re-validated against the hardware present *now*, not just replayed:
+    a mode saved while a Nitrokey was plugged in is reported with `available: false` and
+    the reason once the token is gone, so the app cannot show an unreachable tier as the
+    current protection. A saved file that no longer parses or no longer validates is
+    reported in `saved_error` rather than silently becoming "no mode selected" - a
+    tampered or truncated policy is a fact the person needs to see.
+    """
     import vault_vm
 
     env = vault_vm.detect_security_environment()
     report = vault_vm.evaluate_tiers(env)
+    by_id = {tier["id"]: tier for tier in report["tiers"]}
     saved = None
+    saved_error = None
     try:
         raw = json.loads(security_mode_path().read_text())
-        if isinstance(raw, dict) and raw.get("schema") == SCHEMA and isinstance(raw.get("mode"), str):
-            mode = vault_vm.normalize_tier_id(raw["mode"])
-            custom = raw.get("custom") if mode == "cypherpunk" else None
-            eval_info = vault_vm.validate_cypherpunk_custom(custom) if mode == "cypherpunk" else None
-            saved = dict(
-                mode=mode,
-                custom=eval_info["settings"] if eval_info else None,
-                warnings=eval_info["warnings"] if eval_info else [],
-                utmost_layers_active=eval_info["utmost_layers_active"] if eval_info else None,
-                utmost_layers_total=eval_info["utmost_layers_total"] if eval_info else None,
-                saved_at=raw.get("saved_at"),
-            )
-    except (FileNotFoundError, ValueError, vault_vm.VaultVmError):
-        saved = None
-    return dict(schema=SCHEMA, saved=saved, **report)
+    except FileNotFoundError:
+        raw = None
+    except (ValueError, OSError) as e:
+        raw = None
+        saved_error = "unreadable_security_mode: %s" % str(e)[:120]
+    if raw is not None:
+        if not isinstance(raw, dict) or raw.get("schema") != SCHEMA or not isinstance(raw.get("mode"), str):
+            saved_error = "malformed_security_mode"
+        else:
+            try:
+                mode = vault_vm.normalize_tier_id(raw["mode"])
+                custom = raw.get("custom") if mode == "cypherpunk" else None
+                eval_info = vault_vm.validate_cypherpunk_custom(custom) if mode == "cypherpunk" else None
+            except vault_vm.VaultVmError as e:
+                saved_error = "rejected_security_mode: %s" % str(e)[:200]
+            else:
+                tier = by_id.get(mode) or {}
+                saved = dict(
+                    mode=mode,
+                    custom=eval_info["settings"] if eval_info else None,
+                    warnings=eval_info["warnings"] if eval_info else [],
+                    enforcement=eval_info["enforcement"] if eval_info else {},
+                    utmost_layers_active=eval_info["utmost_layers_active"] if eval_info else None,
+                    utmost_layers_total=eval_info["utmost_layers_total"] if eval_info else None,
+                    acknowledged=bool(raw.get("acknowledged")),
+                    saved_at=raw.get("saved_at"),
+                    # Re-checked against this boot's hardware, not the hardware that was
+                    # present when the mode was saved.
+                    available=bool(tier.get("available")),
+                    missing=list(tier.get("missing") or ()),
+                )
+    effective = effective_security_mode()
+    return dict(
+        schema=SCHEMA,
+        saved=saved,
+        saved_error=saved_error,
+        # What the daemons will enforce, and whether the app's pick agrees with it.
+        effective=effective,
+        effective_matches_saved=(None if effective is None or saved is None else effective["mode"] == saved["mode"]),
+        **report,
+    )
 
 
-def security_level_select(mode, custom_stream=None):
-    """Validate and persist Basic, Advanced, or Cypherpunk mode (with bounded Cypherpunk overrides)."""
+def security_level_select(mode, custom_stream=None, acknowledged=False):
+    """Validate and persist Basic, Advanced, or Cypherpunk mode (with bounded Cypherpunk overrides).
+
+    `acknowledged` is the owner's "must come with a warning" requirement made real on this
+    path too. The GUI had a checkbox, but this helper took no such parameter, so anything
+    calling the Tauri command or this CLI directly could persist a relaxed Cypherpunk
+    policy with no acknowledgement at all. A configuration that raises warnings is now
+    refused here unless the caller passes it, matching `--accept-warnings` on the root CLI.
+    """
     import vault_vm
 
+    if not isinstance(mode, str) or not mode:
+        raise Refused("invalid_security_mode")
     custom = None
     if custom_stream is not None:
         raw = custom_stream.read(4097)
@@ -171,25 +254,43 @@ def security_level_select(mode, custom_stream=None):
         chosen = vault_vm.select_tier(mode, env, custom=custom)
     except vault_vm.VaultVmError as e:
         raise Refused(str(e)) from None
+    warnings = chosen.get("warnings") or []
+    if warnings and not acknowledged:
+        raise Refused("warnings_not_acknowledged")
     record = dict(
         schema=SCHEMA,
         mode=chosen["id"],
         protection_mode=chosen["protection_mode"],
         custom=chosen["custom"],
-        warnings=chosen["warnings"],
+        warnings=warnings,
+        acknowledged=bool(warnings and acknowledged),
         saved_at=now(),
     )
     write_private(security_mode_path(), json.dumps(record, indent=1) + "\n")
     report = vault_vm.evaluate_tiers(env)
+    evaluation = chosen.get("custom_evaluation") or {}
     saved = dict(
         mode=chosen["id"],
         custom=chosen["custom"],
-        warnings=chosen["warnings"],
-        utmost_layers_active=(chosen.get("custom_evaluation") or {}).get("utmost_layers_active"),
-        utmost_layers_total=(chosen.get("custom_evaluation") or {}).get("utmost_layers_total"),
+        warnings=warnings,
+        enforcement=evaluation.get("enforcement") or {},
+        utmost_layers_active=evaluation.get("utmost_layers_active"),
+        utmost_layers_total=evaluation.get("utmost_layers_total"),
+        acknowledged=record["acknowledged"],
         saved_at=record["saved_at"],
+        available=True,
+        missing=[],
     )
-    return dict(schema=SCHEMA, saved=saved, selected=chosen, **report)
+    effective = effective_security_mode()
+    return dict(
+        schema=SCHEMA,
+        saved=saved,
+        saved_error=None,
+        effective=effective,
+        effective_matches_saved=(None if effective is None else effective["mode"] == chosen["id"]),
+        selected=chosen,
+        **report,
+    )
 
 
 def agreement_version(value):
@@ -620,8 +721,13 @@ def main(argv=None):
     g.add_argument("version")
     sl = sub.add_parser("security-level")
     sl.add_argument("action", choices=("state", "select"))
+    # Optional because `state` takes no mode; `select` without one is refused below
+    # rather than persisting whatever None normalizes to.
     sl.add_argument("mode", nargs="?")
     sl.add_argument("--custom-stdin", action="store_true")
+    sl.add_argument(
+        "--acknowledge", action="store_true", help="acknowledge every warning a relaxed Cypherpunk configuration raises"
+    )
     b = sub.add_parser("build")
     b.add_argument("--order", required=True)
     b.add_argument("--hours", type=int, default=8)
@@ -636,7 +742,8 @@ def main(argv=None):
                       )[a.command]() if a.command != "security-level" else (
                           security_level_state()
                           if a.action == "state"
-                          else security_level_select(a.mode, sys.stdin if a.custom_stdin else None)
+                          else security_level_select(a.mode, sys.stdin if a.custom_stdin else None,
+                                                     acknowledged=a.acknowledge)
                       )  # fmt: skip
         print(json.dumps(result))
         return 0

@@ -142,7 +142,16 @@ pub fn export(request: &str) -> Result<String, String> {
 }
 
 /// Select Basic, Advanced, or Cypherpunk mode (with optional bounded Cypherpunk custom JSON).
-pub fn security_level_select(mode: &str, custom: Option<&str>) -> Result<String, String> {
+/// Persist a protection mode. `acknowledged` carries the person's acceptance of the
+/// warnings a relaxed Cypherpunk configuration raises; the helper refuses to save such a
+/// configuration without it. The flag used to exist only as a checkbox in the WebView,
+/// so this command and the helper's CLI could both persist a relaxed policy with no
+/// acknowledgement at all - the opposite of the stated requirement.
+pub fn security_level_select(
+    mode: &str,
+    custom: Option<&str>,
+    acknowledged: bool,
+) -> Result<String, String> {
     security_mode(mode)?;
     if let Some(raw) = custom {
         if mode != "cypherpunk" {
@@ -156,8 +165,12 @@ pub fn security_level_select(mode: &str, custom: Option<&str>) -> Result<String,
         if !parsed.is_object() {
             return Err("invalid_custom_settings".into());
         }
+        let mut args = vec!["security-level", "select", mode, "--custom-stdin"];
+        if acknowledged {
+            args.push("--acknowledge");
+        }
         let mut child = Command::new(HELPER)
-            .args(["security-level", "select", mode, "--custom-stdin"])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -168,6 +181,11 @@ pub fn security_level_select(mode: &str, custom: Option<&str>) -> Result<String,
         }
         let output = child.wait_with_output().map_err(|_| "helper_unavailable")?;
         return checked_json(&output.stdout);
+    }
+    if acknowledged {
+        // A mode with no custom settings raises no warnings, so there is nothing to
+        // acknowledge: refuse rather than pass a flag that would have no meaning.
+        return Err("acknowledge_requires_custom_settings".into());
     }
     call(&["security-level", "select", mode])
 }
@@ -374,16 +392,81 @@ mod tests {
             assert!(security_mode(bad).is_err(), "{bad}");
         }
         assert_eq!(
-            security_level_select("basic", Some("{}")).unwrap_err(),
+            security_level_select("basic", Some("{}"), false).unwrap_err(),
             "custom_requires_cypherpunk"
         );
         assert_eq!(
-            security_level_select("cypherpunk", Some("not-json")).unwrap_err(),
+            security_level_select("cypherpunk", Some("not-json"), false).unwrap_err(),
             "invalid_custom_settings"
         );
         assert_eq!(
-            security_level_select("cypherpunk", Some("[1,2]")).unwrap_err(),
+            security_level_select("cypherpunk", Some("[1,2]"), false).unwrap_err(),
             "invalid_custom_settings"
+        );
+    }
+
+    #[test]
+    fn custom_settings_are_refused_exactly_at_the_limit_not_near_it() {
+        // Build an object whose serialization is exactly CUSTOM_LIMIT bytes, and one a
+        // single byte longer. The limit is a byte count, so the boundary is the only
+        // interesting case; neither size must be rejected for the wrong reason.
+        let overhead = r#"{"pad":""}"#.len();
+        let at_limit = format!(r#"{{"pad":"{}"}}"#, "a".repeat(CUSTOM_LIMIT - overhead));
+        assert_eq!(at_limit.len(), CUSTOM_LIMIT);
+        let over_limit = format!(r#"{{"pad":"{}"}}"#, "a".repeat(CUSTOM_LIMIT - overhead + 1));
+        assert_eq!(over_limit.len(), CUSTOM_LIMIT + 1);
+        assert_eq!(
+            security_level_select("cypherpunk", Some(&over_limit), false).unwrap_err(),
+            "custom_settings_too_large"
+        );
+        // At the limit the payload is legal, so whatever happens next is about the
+        // helper, not about this check. The outcome of actually reaching the helper
+        // depends on whether one is installed on the machine running the tests, so
+        // assert only what is this function's responsibility: a legal payload is never
+        // rejected by the size or shape guards.
+        let err = security_level_select("cypherpunk", Some(&at_limit), false).unwrap_err();
+        assert!(
+            err != "custom_settings_too_large" && err != "invalid_custom_settings",
+            "a payload of exactly the limit was rejected as {err}"
+        );
+    }
+
+    #[test]
+    fn acknowledgement_is_only_meaningful_with_custom_settings() {
+        for mode in ["basic", "advanced", "cypherpunk"] {
+            assert_eq!(
+                security_level_select(mode, None, true).unwrap_err(),
+                "acknowledge_requires_custom_settings",
+                "{mode}"
+            );
+        }
+        // With custom settings the flag is meaningful, so it is not refused here.
+        let err = security_level_select("cypherpunk", Some("{}"), true).unwrap_err();
+        assert_ne!(err, "acknowledge_requires_custom_settings");
+    }
+
+    #[test]
+    fn a_helper_reply_is_only_accepted_as_schema_1_json_within_the_size_limit() {
+        // The success path of every helper call goes through here, and none of it was
+        // covered: the three existing cases were all refusals.
+        assert_eq!(
+            checked_json(br#"  {"schema": 1, "saved": null}  "#).unwrap(),
+            r#"{"schema": 1, "saved": null}"#
+        );
+        for (raw, want) in [
+            (br#"{"schema": 2}"#.as_slice(), "invalid_helper_schema"),
+            (br#"{}"#.as_slice(), "invalid_helper_schema"),
+            (br#"[{"schema": 1}]"#.as_slice(), "invalid_helper_schema"),
+            (br#"not json"#.as_slice(), "invalid_helper_response"),
+            (br#""#.as_slice(), "invalid_helper_response"),
+            (b"\xff\xfe".as_slice(), "invalid_helper_response"),
+        ] {
+            assert_eq!(checked_json(raw).unwrap_err(), want, "{raw:?}");
+        }
+        let oversize = vec![b' '; RESPONSE_LIMIT + 1];
+        assert_eq!(
+            checked_json(&oversize).unwrap_err(),
+            "helper_response_too_large"
         );
     }
 }
