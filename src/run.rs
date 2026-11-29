@@ -847,8 +847,14 @@ pub async fn client_once(
         e.close(0u32.into(), b"session ended");
     }
     // Give queued CONNECTION_CLOSE frames a bounded chance to release the peer's
-    // single-session slot before a replacement connection is attempted.
-    let _ = timeout(Duration::from_millis(250), endpoints[0].wait_idle()).await;
+    // single-session slot before a replacement connection is attempted. Clean scheduled
+    // rotations use a tight 50 ms drain so active web/DNS loads do not stall.
+    let drain = if result.is_ok() {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(250)
+    };
+    let _ = timeout(drain, endpoints[0].wait_idle()).await;
     result
 }
 
@@ -857,8 +863,15 @@ pub async fn client(c: &Config, fds: &BTreeMap<String, i32>, tun_fd: Option<i32>
     let mut backoff = 1;
     loop {
         let start = Instant::now();
-        let _ = client_once(c, fds, tun_fd).await;
+        let res = client_once(c, fds, tun_fd).await;
         println!("{{\"event\":\"reconnecting\"}}");
+        if res.is_ok() && start.elapsed() > Duration::from_secs(10) {
+            // Scheduled session-key rotation: reconnect immediately without a 1 s blackout
+            // that would drop in-flight DNS queries and TCP handshakes.
+            backoff = 1;
+            sleep(Duration::from_millis(20)).await;
+            continue;
+        }
         if start.elapsed() > Duration::from_secs(10) {
             backoff = 1;
         }

@@ -151,15 +151,17 @@ fn material(
 /// a server frees a stale session quickly and the client can reconnect at once; keep-
 /// alives every 2 s hold the path open through NAT. See `cypherpunk help threat-model`.
 pub fn transport(mtu: u16) -> Arc<TransportConfig> {
-    let mut cc = quinn::congestion::NewRenoConfig::default();
-    cc.initial_window(1 << 20);
+    // Use BBR (matching src/cloak.rs): NewReno collapsed its congestion window to ~3 packets
+    // on transient paced-link drops, causing 30s browser load timeouts on heavy pages.
+    let mut cc = quinn::congestion::BbrConfig::default();
+    cc.initial_window(4 << 20);
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(0u8.into())
         .max_concurrent_uni_streams(0u8.into())
-        .datagram_receive_buffer_size(Some(1 << 20))
-        .datagram_send_buffer_size(1 << 20)
-        .receive_window((1u32 << 20).into())
-        .send_window(1 << 20)
+        .datagram_receive_buffer_size(Some(4 << 20))
+        .datagram_send_buffer_size(4 << 20)
+        .receive_window((4u32 << 20).into())
+        .send_window(4 << 20)
         .congestion_controller_factory(Arc::new(cc))
         .initial_mtu(mtu)
         .min_mtu(mtu)

@@ -346,9 +346,13 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for 
 type Upstream = Box<dyn Stream>;
 /// Idle upstream connections kept for reuse (RFC 7858 §3.4): a lookup then costs one
 /// round trip instead of TCP + a hybrid post-quantum TLS handshake + one.
-const POOL: usize = 4;
-/// An idle connection older than this is closed rather than reused.
-const IDLE: Duration = Duration::from_secs(20);
+const POOL: usize = 16;
+/// An idle connection older than this is closed rather than reused (public DoT resolvers
+/// routinely close idle TLS sessions after ~10 s).
+const IDLE: Duration = Duration::from_secs(8);
+/// Fast-fail timeout for a reused idle socket: healthy DoT answers in 5-60 ms, so a half-closed
+/// socket must not consume 3 s of the caller's DNS deadline before opening a fresh connection.
+const IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// One query and its answer on an upstream connection (2-byte length framing).
 async fn exchange(tls: &mut Upstream, b: &[u8]) -> Result<Vec<u8>> {
@@ -429,15 +433,28 @@ impl Resolver {
 
     async fn ask_target(&self, target: &UpstreamTarget, b: &[u8]) -> Result<Vec<u8>> {
         if let Some(mut c) = target.take_idle()
-            && let Ok(Ok(answer)) = timeout(Duration::from_secs(3), exchange(&mut c, b)).await
+            && let Ok(Ok(answer)) = timeout(IDLE_PROBE_TIMEOUT, exchange(&mut c, b)).await
         {
             target.put_idle(c);
             return Ok(answer);
         }
-        let mut c = self.connect_target(target).await?;
-        let answer = timeout(Duration::from_secs(3), exchange(&mut c, b)).await??;
-        target.put_idle(c);
-        Ok(answer)
+        // Try up to two fresh connections so a single transient TLS/TCP hiccup never causes
+        // a browser `dnsNotFound` error even when only one upstream resolver is configured.
+        let mut last_err = None;
+        for _ in 0..2 {
+            match self.connect_target(target).await {
+                Ok(mut c) => match timeout(Duration::from_secs(3), exchange(&mut c, b)).await {
+                    Ok(Ok(answer)) => {
+                        target.put_idle(c);
+                        return Ok(answer);
+                    }
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(e) => last_err = Some(e.into()),
+                },
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("upstream DNS query failed")))
     }
 
     /// The answer to `b` from the upstream pool: selects a starting upstream uniformly at
@@ -553,7 +570,7 @@ async fn work() -> Result<()> {
             Some(TlsConnector::from(Arc::new(upstream_tls(roots)?)))
         },
         targets,
-        slots: Arc::new(Semaphore::new(16)),
+        slots: Arc::new(Semaphore::new(64)),
         connects: AtomicU64::new(0),
         blocklist,
         count: AtomicU64::new(0),
@@ -577,7 +594,7 @@ async fn work() -> Result<()> {
     let tcp = TcpListener::bind(c.listen).await?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut buffer = vec![0; 65536];
-    let mut budget = cypherpunk_vpn::run::Budget::new(100, 409600);
+    let mut budget = cypherpunk_vpn::run::Budget::new(500, 2_048_000);
     loop {
         tokio::select! {
             _=term.recv()=>break,
@@ -593,7 +610,7 @@ async fn work() -> Result<()> {
                 let Ok(permit)=resolver.slots.clone().try_acquire_owned() else {continue};
                 let r=resolver.clone();let u=udp.clone();let query=buffer[..n].to_vec();
                 tokio::spawn(async move {let _permit=permit;
-                    if let Ok(Ok(mut answer))=timeout(Duration::from_secs(5),r.query(&query)).await {
+                    if let Ok(Ok(mut answer))=timeout(Duration::from_secs(8),r.query(&query)).await {
                         if answer.len()>1232 {answer.truncate(12);answer[2]|=2;for v in &mut answer[4..12]{*v=0;}}
                         let _=u.send_to(&answer,peer).await;
                     }
@@ -610,7 +627,7 @@ async fn work() -> Result<()> {
                         stream.write_all(&u16::try_from(answer.len())?.to_be_bytes()).await?;stream.write_all(&answer).await?;
                         Ok::<(),anyhow::Error>(())
                     };
-                    let _=timeout(Duration::from_secs(5),work).await;
+                    let _=timeout(Duration::from_secs(8),work).await;
                 });
             }
         }
@@ -991,6 +1008,29 @@ mod tests {
                 .unwrap();
             assert_eq!(&ans[..2], &[11, i]);
         }
+        assert!(pq_acc.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn dead_idle_connection_fails_over_fast_and_retries_fresh() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (pq_addr, pq_acc) = upstream_serving(kx_group::X25519MLKEM768, false).await;
+        let r = resolver_to_many(&[pq_addr]);
+        // Seed a silently hanging blackhole stream into the idle pool (simulating Cloudflare/
+        // Google silently dropping an idle DoT connection without FIN/RST).
+        let (client_half, _server_half) = tokio::io::duplex(64);
+        r.targets[0].put_idle(Box::new(client_half));
+        let started = std::time::Instant::now();
+        let ans = r
+            .query(&make_query([0x42, 0x19], "example.com"))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(&ans[..2], &[0x42, 0x19]);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "dead idle DoT socket should fail fast in ~800ms, took {elapsed:?}"
+        );
         assert!(pq_acc.load(Ordering::Relaxed) >= 1);
     }
 

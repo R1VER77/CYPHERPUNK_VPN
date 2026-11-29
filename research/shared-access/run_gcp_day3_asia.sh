@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # GCP Day 3 (asia-southeast1) timing-margin qualification runner + 3-day mix_qualification.py gate.
-# Must be run on UTC day 2026-11-28 or later so Day 1 (2026-11-26), Day 2 (2026-11-27),
-# and Day 3 (2026-11-28+) span three strictly distinct UTC calendar days.
+# Must be run on UTC day 2026-11-30 or later so Day 1 (us-central1, 2026-11-26),
+# Day 2 (europe-west3, 2026-11-29), and Day 3 (asia-southeast1, 2026-11-30+)
+# span three strictly distinct UTC calendar days.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -9,12 +10,12 @@ GCLOUD="${GCLOUD:-/home/debian/tools/wayqo-cloud/google-cloud-sdk/bin/gcloud}"
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-/home/debian/.config/gcloud-wayqo}"
 PROJECT="wayqo-testing-20261016"
 ZONE="asia-southeast1-a"
-VM="cpvpn-qual-261128-asia"
-SEED="${SEED:-2026112801}"
+VM="cpvpn-qual-261130-asia"
+SEED="${SEED:-2026113001}"
 TODAY_UTC="$(date -u +%Y-%m-%d)"
 
-if [[ "$TODAY_UTC" < "2026-11-28" ]]; then
-  echo "Refusing Day 3 run on $TODAY_UTC UTC: mix_qualification.py requires a 3rd distinct UTC calendar day (>= 2026-11-28)." >&2
+if [[ "$TODAY_UTC" < "2026-11-30" ]]; then
+  echo "Refusing Day 3 run on $TODAY_UTC UTC: mix_qualification.py requires a 3rd distinct UTC calendar day (>= 2026-11-30)." >&2
   exit 1
 fi
 
@@ -67,8 +68,8 @@ sudo docker run --rm --privileged \
   -v /tmp/repo/tools:/lab/tools:ro \
   -v /tmp/trial-asia:/out \
   cpvpn-mixlab:2 \
-  python3 /lab/tools/mix_lab.py --bin /kp/bin --out /out --profile timing-margin --seed "$SEED_ARG" --mix-seconds 1200 --baseline-seconds 300
-python3 /tmp/repo/tools/mix_holdout.py /tmp/trial-asia --out /tmp/SHARED_ACCESS_GCP_ASIA_20261128.json --require-margin
+  python3 /lab/tools/mix_lab.py --bin /kp/bin --out /out --profile timing-margin --seed "$SEED_ARG" --mix-seconds 1800 --baseline-seconds 300
+python3 /tmp/repo/tools/mix_holdout.py /tmp/trial-asia --out /tmp/SHARED_ACCESS_GCP_ASIA_20261130.json --require-margin
 sudo rm -rf /tmp/trial-asia /tmp/kp-bin /tmp/repo /tmp/cpvpn-src.tar.gz /tmp/kp-bin.tar.gz
 RUNEOF
 chmod +x /tmp/remote_run_asia.sh
@@ -116,19 +117,19 @@ if [ "$rc_final" != "0" ]; then
   exit 1
 fi
 
-"$GCLOUD" compute scp "$VM:/tmp/SHARED_ACCESS_GCP_ASIA_20261128.json" \
-  "$ROOT/docs/evidence/SHARED_ACCESS_GCP_ASIA_20261128.json" \
+"$GCLOUD" compute scp "$VM:/tmp/SHARED_ACCESS_GCP_ASIA_20261130.json" \
+  "$ROOT/docs/evidence/SHARED_ACCESS_GCP_ASIA_20261130.json" \
   --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
 
 echo "=== 5. Run 3-day mix_qualification.py ==="
 cat > /tmp/gcp-3day-manifest.json <<EOF
 [
   {"region": "us-central1", "report": "$ROOT/docs/evidence/SHARED_ACCESS_GCP_US_20261126.json"},
-  {"region": "europe-west3", "report": "$ROOT/docs/evidence/SHARED_ACCESS_GCP_EU_20261127_R2.json"},
-  {"region": "asia-southeast1", "report": "$ROOT/docs/evidence/SHARED_ACCESS_GCP_ASIA_20261128.json"}
+  {"region": "europe-west3", "report": "$ROOT/docs/evidence/SHARED_ACCESS_GCP_EU_20261129.json"},
+  {"region": "asia-southeast1", "report": "$ROOT/docs/evidence/SHARED_ACCESS_GCP_ASIA_20261130.json"}
 ]
 EOF
 "$ROOT/.venv/bin/python" "$ROOT/tools/mix_qualification.py" /tmp/gcp-3day-manifest.json \
-  --out "$ROOT/docs/evidence/SHARED_ACCESS_GCP_QUALIFICATION_20261128.json"
+  --out "$ROOT/docs/evidence/SHARED_ACCESS_GCP_QUALIFICATION_20261130.json"
 rm -f /tmp/gcp-3day-manifest.json
 echo "=== DAY 3 QUALIFICATION PASSED ==="

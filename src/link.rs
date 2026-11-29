@@ -133,9 +133,10 @@ impl Pace {
     pub fn per_second(self) -> f64 {
         self.slots as f64 / self.clock.as_secs_f64()
     }
-    /// The send queue: about 100 ms of cells, at least 128.
+    /// The send queue: about 250 ms of cells, at least 256, so gigabit CDN page-load bursts
+    /// are absorbed cleanly without tail-dropping whole TCP initial windows.
     pub fn queue(self) -> usize {
-        ((self.per_second() / 10.0) as usize).clamp(128, 4096)
+        ((self.per_second() / 4.0) as usize).clamp(256, 4096)
     }
 }
 

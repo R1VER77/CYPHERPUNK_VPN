@@ -877,9 +877,13 @@ pub async fn serve_clocked(
                         }
                     };
                     let tick = async move {
-                        let (step, ahead) =
-                            (sc.clock.step_ns(), sc.clock.lookahead.as_nanos() as u64);
+                        let (step, ahead, jitter_max) = (
+                            sc.clock.step_ns(),
+                            sc.clock.lookahead.as_nanos() as u64,
+                            sc.clock.jitter_ns(),
+                        );
                         let mut grid = None;
+                        let mut jitter = SlotJitter::new(jitter_max);
                         let mut timer =
                             tokio::time::interval(wire_clock_wake_interval(sc.clock.lookahead));
                         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -890,6 +894,7 @@ pub async fn serve_clocked(
                                 step,
                                 ahead,
                                 &mut grid,
+                                &mut jitter,
                                 &queue,
                                 &sc.slots,
                                 &stats_down,
@@ -1381,6 +1386,22 @@ impl WireClock {
         (1e9 / self.packets_per_second) as u64
     }
 
+    /// Bounded, zero-mean cryptographic slot micro-jitter (ns) around each nominal grid slot.
+    /// Masks ~4-20 us Linux `fq` softirq/hrtimer CPU-contention jitter when a browser shares
+    /// client CPU cores, with 0.00 ms added mean latency, zero drift, and strict monotonicity
+    /// (since `jitter <= step / 3` guarantees `slot[k] - slot[k-1] >= step / 3`).
+    /// Override via `CPVPN_WIRE_CLOCK_JITTER_US` (`0` disables for deterministic clock tests).
+    fn jitter_ns(&self) -> u64 {
+        let step = self.step_ns();
+        let max_safe = step / 3;
+        if let Ok(raw) = std::env::var("CPVPN_WIRE_CLOCK_JITTER_US")
+            && let Ok(us) = raw.parse::<u64>()
+        {
+            return (us.saturating_mul(1_000)).min(max_safe);
+        }
+        max_safe.min(75_000)
+    }
+
     /// Opt-in escape hatch (`CPVPN_WIRE_CLOCK_ALLOW_TCP_FALLBACK=1`) permitting TCP fallback
     /// when the wire clock is enabled. Default `false` (fail-closed) so dropping UDP 443
     /// cannot downgrade a clocked client off SO_TXTIME QUIC.
@@ -1641,6 +1662,61 @@ fn paced_endpoint(
 /// The wire clock's feeder: while a QUIC session is up, gives every slot due within the
 /// look-ahead one datagram (WireGuard's oldest, or a decoy) and queues its slot for the
 /// paced socket. A stall shorter than the look-ahead is caught up the moment it ends.
+/// Buffered OS-CSPRNG micro-jitter applied to each nominal `SO_TXTIME` grid slot.
+/// Zero-mean uniform in `[-max_ns, +max_ns]` anchored to the deterministic grid `t0 + k * step`
+/// (zero long-term drift, monotonic clamping so `fq` never reorders packets).
+struct SlotJitter {
+    max_ns: u64,
+    last_slot: u64,
+    buf: [u8; 4096],
+    pos: usize,
+}
+
+impl SlotJitter {
+    fn new(max_ns: u64) -> Self {
+        Self {
+            max_ns,
+            last_slot: 0,
+            buf: [0u8; 4096],
+            pos: 4096,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_slot = 0;
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        if self.pos + 8 > self.buf.len() {
+            // Refill 4 KiB from OS CSPRNG (~8 syscalls/s at 4,200 pps).
+            use ::aws_lc_rs::rand::SecureRandom;
+            let _ = ::aws_lc_rs::rand::SystemRandom::new().fill(&mut self.buf);
+            self.pos = 0;
+        }
+        let val = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        val
+    }
+
+    fn apply(&mut self, base: u64) -> u64 {
+        if self.max_ns == 0 {
+            self.last_slot = base;
+            return base;
+        }
+        let span = self.max_ns.saturating_mul(2).saturating_add(1);
+        let offset = (self.next_u64() % span) as i128 - self.max_ns as i128;
+        let shifted = (base as i128 + offset).max(1) as u64;
+        // Preserve strict monotonicity (at least 1 us gap) if a jump ever overlaps last_slot.
+        let at = if self.last_slot > 0 {
+            shifted.max(self.last_slot.saturating_add(1_000))
+        } else {
+            shifted
+        };
+        self.last_slot = at;
+        at
+    }
+}
+
 async fn feed(
     clock: WireClock,
     current: Arc<Mutex<Option<ClientSink>>>,
@@ -1648,21 +1724,34 @@ async fn feed(
     slots: Slots,
     stats: Arc<Stats>,
 ) {
-    let (step, ahead) = (clock.step_ns(), clock.lookahead.as_nanos() as u64);
+    let (step, ahead, jitter_max) = (
+        clock.step_ns(),
+        clock.lookahead.as_nanos() as u64,
+        clock.jitter_ns(),
+    );
     let mut grid: Option<(u64, u64)> = None; // (t0, next k) of the current session
+    let mut jitter = SlotJitter::new(jitter_max);
     let mut timer = tokio::time::interval(wire_clock_wake_interval(clock.lookahead));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
         let sink = current.lock().unwrap().clone();
         match sink {
-            Some(ClientSink::Quic(c)) => {
-                feed_step(&c, step, ahead, &mut grid, &queue, &slots, &stats)
-            }
+            Some(ClientSink::Quic(c)) => feed_step(
+                &c,
+                step,
+                ahead,
+                &mut grid,
+                &mut jitter,
+                &queue,
+                &slots,
+                &stats,
+            ),
             _ => {
                 // No QUIC session (connecting, or the TCP fallback): a new session starts
                 // a new grid with no stale slots.
                 grid = None;
+                jitter.reset();
                 slots.lock().unwrap().clear();
             }
         }
@@ -1672,11 +1761,13 @@ async fn feed(
 /// One pass of a feeder for connection `c`: every slot of its grid due before the
 /// look-ahead gets one datagram from `queue` (or a decoy), its slot queued for `c`'s
 /// destination on the paced socket.
+#[allow(clippy::too_many_arguments)]
 fn feed_step(
     c: &Connection,
     step: u64,
     ahead: u64,
     grid: &mut Option<(u64, u64)>,
+    jitter: &mut SlotJitter,
     queue: &Mutex<std::collections::VecDeque<Bytes>>,
     slots: &Slots,
     stats: &Stats,
@@ -1691,7 +1782,8 @@ fn feed_step(
     }
     *grid = Some((t0, next));
     stats.clock.queue(queue.lock().unwrap().len());
-    for at in due {
+    for base in due {
+        let at = jitter.apply(base);
         let d = queue.lock().unwrap().pop_front();
         let real = d.is_some();
         stats.clock.record(now, |b| {
@@ -3270,6 +3362,44 @@ mod tests {
         assert_eq!(
             wire_clock_wake_interval(Duration::from_millis(1)),
             Duration::from_micros(500)
+        );
+    }
+
+    #[test]
+    fn slot_jitter_is_zero_mean_monotonic_and_drift_free() {
+        let step: u64 = 238_095; // 4200 pps
+        let max_j: u64 = 75_000;
+        let mut jitter = SlotJitter::new(max_j);
+        let t0: u64 = 10_000_000_000;
+        let n = 4_000u64;
+        let mut prev = 0u64;
+        let mut sum_offset: i128 = 0;
+        let mut iats = Vec::with_capacity(n as usize);
+        for k in 0..n {
+            let base = t0 + k * step;
+            let at = jitter.apply(base);
+            assert!(
+                at >= base - max_j && at <= base + max_j,
+                "offset out of bounds"
+            );
+            if k > 0 {
+                assert!(at > prev, "slots must stay strictly monotonic");
+                iats.push((at - prev) as f64);
+            }
+            sum_offset += at as i128 - base as i128;
+            prev = at;
+        }
+        let mean_offset = sum_offset as f64 / n as f64;
+        assert!(
+            mean_offset.abs() < 5_000.0,
+            "mean offset should stay near 0 ns (got {mean_offset:.1})"
+        );
+        let mean_iat = iats.iter().sum::<f64>() / iats.len() as f64;
+        let var = iats.iter().map(|x| (x - mean_iat).powi(2)).sum::<f64>() / iats.len() as f64;
+        let std_us = var.sqrt() / 1_000.0;
+        assert!(
+            (45.0..=75.0).contains(&std_us),
+            "expected ~61 us IAT std to mask 4-16 us softirq jitter, got {std_us:.1} us"
         );
     }
 

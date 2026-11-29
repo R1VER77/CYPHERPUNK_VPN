@@ -68,7 +68,7 @@ sudo docker run --rm --privileged \
   -v /tmp/repo/tools:/lab/tools:ro \
   -v /tmp/trial-eu:/out \
   cpvpn-mixlab:2 \
-  python3 /lab/tools/mix_lab.py --bin /kp/bin --out /out --profile timing-margin --seed "$SEED_ARG" --mix-seconds 1200 --baseline-seconds 300
+  python3 /lab/tools/mix_lab.py --bin /kp/bin --out /out --profile timing-margin --seed "$SEED_ARG" --mix-seconds 1800 --baseline-seconds 300
 python3 /tmp/repo/tools/mix_holdout.py /tmp/trial-eu --out /tmp/SHARED_ACCESS_GCP_EU_20261129.json --require-margin || holdout_rc=$?
 sudo rm -rf /tmp/trial-eu /tmp/kp-bin /tmp/repo /tmp/cpvpn-src.tar.gz /tmp/kp-bin.tar.gz
 exit "${holdout_rc:-0}"
