@@ -1670,6 +1670,7 @@ struct SlotJitter {
     last_slot: u64,
     buf: [u8; 4096],
     pos: usize,
+    entropy_failed: bool,
 }
 
 impl SlotJitter {
@@ -1679,6 +1680,7 @@ impl SlotJitter {
             last_slot: 0,
             buf: [0u8; 4096],
             pos: 4096,
+            entropy_failed: false,
         }
     }
 
@@ -1686,16 +1688,29 @@ impl SlotJitter {
         self.last_slot = 0;
     }
 
-    fn next_u64(&mut self) -> u64 {
+    /// The next 8 bytes of OS CSPRNG output, or `None` if the generator failed.
+    ///
+    /// The error is never discarded: on failure the buffer still holds the bytes this
+    /// feeder has already sent, and resetting `pos` to 0 would replay them, turning the
+    /// jitter into a repeating sequence an observer could in principle learn. Wipe the
+    /// buffer and report the failure instead.
+    fn next_u64(&mut self) -> Option<u64> {
         if self.pos + 8 > self.buf.len() {
             // Refill 4 KiB from OS CSPRNG (~8 syscalls/s at 4,200 pps).
             use ::aws_lc_rs::rand::SecureRandom;
-            let _ = ::aws_lc_rs::rand::SystemRandom::new().fill(&mut self.buf);
+            if ::aws_lc_rs::rand::SystemRandom::new()
+                .fill(&mut self.buf)
+                .is_err()
+            {
+                self.buf.fill(0);
+                self.pos = self.buf.len();
+                return None;
+            }
             self.pos = 0;
         }
         let val = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
         self.pos += 8;
-        val
+        Some(val)
     }
 
     fn apply(&mut self, base: u64) -> u64 {
@@ -1703,8 +1718,36 @@ impl SlotJitter {
             self.last_slot = base;
             return base;
         }
+        let raw = self.next_u64();
+        self.apply_with(base, raw)
+    }
+
+    /// [`Self::apply`] with the entropy draw supplied, so the generator-failure path is
+    /// reachable from a test without a working CSPRNG having to be taken away.
+    fn apply_with(&mut self, base: u64, raw: Option<u64>) -> u64 {
+        if self.max_ns == 0 {
+            self.last_slot = base;
+            return base;
+        }
+        // `% span` is biased by at most span / 2^64, far below the nanosecond resolution
+        // of a slot, so rejection sampling would buy nothing and could loop if the
+        // generator were broken.
         let span = self.max_ns.saturating_mul(2).saturating_add(1);
-        let offset = (self.next_u64() % span) as i128 - self.max_ns as i128;
+        let Some(raw) = raw else {
+            // Fail closed onto the bare grid: that is the constant rate the website
+            // fingerprinting measurements are taken on, so losing the jitter costs the
+            // softirq masking and nothing else.
+            if !self.entropy_failed {
+                self.entropy_failed = true;
+                println!(
+                    "{{\"event\":\"slot_jitter_disabled\",\"reason\":\"os_csprng_unavailable\"}}"
+                );
+            }
+            self.max_ns = 0;
+            self.last_slot = base;
+            return base;
+        };
+        let offset = (raw % span) as i128 - self.max_ns as i128;
         let shifted = (base as i128 + offset).max(1) as u64;
         // Preserve strict monotonicity (at least 1 us gap) if a jump ever overlaps last_slot.
         let at = if self.last_slot > 0 {
@@ -3401,6 +3444,34 @@ mod tests {
             (45.0..=75.0).contains(&std_us),
             "expected ~61 us IAT std to mask 4-16 us softirq jitter, got {std_us:.1} us"
         );
+    }
+
+    #[test]
+    fn slot_jitter_falls_back_to_the_bare_grid_when_the_os_generator_fails() {
+        let step: u64 = 238_095;
+        let mut jitter = SlotJitter::new(75_000);
+        let t0: u64 = 10_000_000_000;
+
+        // A working draw jitters the slot away from the grid.
+        let jittered = jitter.apply_with(t0, Some(12_345_678_901_234_567));
+        assert_ne!(jittered, t0, "a successful draw should move the slot");
+
+        // The first failure disables the jitter and returns the nominal grid slot.
+        let at = jitter.apply_with(t0 + step, None);
+        assert_eq!(at, t0 + step, "a failed draw must fall back to the bare grid");
+        assert_eq!(jitter.max_ns, 0, "the jitter must stay off once entropy failed");
+        assert!(jitter.entropy_failed);
+
+        // It stays off afterwards even when entropy comes back, so the stream cannot
+        // silently resume from a buffer whose bytes have already been sent.
+        let mut prev = at;
+        for k in 2..32 {
+            let base = t0 + k * step;
+            let at = jitter.apply_with(base, Some(k * 7_919));
+            assert_eq!(at, base, "the grid must stay bare after an entropy failure");
+            assert!(at > prev, "slots must stay strictly monotonic");
+            prev = at;
+        }
     }
 
     #[test]

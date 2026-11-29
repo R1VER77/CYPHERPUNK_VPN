@@ -203,12 +203,18 @@ const LINK_LIVE_WAIT: Duration = Duration::from_secs(2);
 /// A next hop found dead is skipped for this long.
 const DEAD_FOR: Duration = Duration::from_secs(30);
 
-fn random_u64() -> u64 {
+/// A draw from the OS generator, or `None` if it failed.
+///
+/// The error is reported rather than folded into a zero: a silent zero makes both the
+/// rotation deadline and the choice of the next exit deterministic, which is exactly
+/// what the rotation window exists to hide. Callers fail closed instead.
+fn random_u64() -> Option<u64> {
     use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 8];
-    // The OS generator; if it ever fails, rotation simply waits the window's minimum.
-    let _ = aws_lc_rs::rand::SystemRandom::new().fill(&mut b);
-    u64::from_be_bytes(b)
+    aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut b)
+        .ok()
+        .map(|()| u64::from_be_bytes(b))
 }
 
 /// The next hops of the server before the exit: the exit, then standby exits. New
@@ -243,7 +249,9 @@ impl NextHops {
     }
     fn draw(&self) -> Duration {
         let [lo, hi] = self.window.unwrap_or([0, 0]);
-        Duration::from_secs(lo + random_u64() % (hi - lo + 1))
+        // Without entropy, wait the window's minimum: sooner, never later.
+        let spread = random_u64().map_or(0, |r| r % (hi - lo + 1));
+        Duration::from_secs(lo + spread)
     }
     fn is_dead(&self, a: &SocketAddr) -> bool {
         self.dead
@@ -257,8 +265,10 @@ impl NextHops {
             let others: Vec<usize> = (0..n)
                 .filter(|&k| k != self.current && !self.is_dead(&self.order[k]))
                 .collect();
-            if !others.is_empty() {
-                self.current = others[(random_u64() % others.len() as u64) as usize];
+            // A predictable choice of next exit is worse than not rotating yet, so a
+            // generator failure holds the current exit and re-arms the deadline.
+            if let (false, Some(r)) = (others.is_empty(), random_u64()) {
+                self.current = others[(r % others.len() as u64) as usize];
             }
             self.rotate_at = Some(Instant::now() + self.draw());
         }
