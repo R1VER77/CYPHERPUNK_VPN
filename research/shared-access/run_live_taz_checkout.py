@@ -5,10 +5,14 @@ Modes:
   --probe-only     Boot an isolated Tor SOCKS5 proxy, query two independent live Zcash testnet
                    operators (testnet.zec.rocks gRPC and api.testnet.cipherscan.app REST) over
                    Tor, and verify byte-for-byte agreement on a live confirmed block hash.
-  --txid <64-hex>  Verify a real funded shielded Orchard testnet transaction across BOTH live
-                   watchers over Tor, execute an isolated Tor v3 .onion RFC 9578 + PqEpochStamper
-                   blind checkout, redeem the minted tokens via shared_admission, and write
-                   aggregate evidence (never storing txid or order_id in client storage).
+  --txid <64-hex>  Additionally verify that a funded shielded Orchard testnet transaction is
+                   present and sufficiently confirmed, agreeing byte-for-byte across both
+                   watchers over Tor, and write aggregate evidence.
+
+Scope: this verifies the two independent watchers and, with --txid, one transaction. It does
+not perform a checkout. Minting RFC 9578 + PqEpochStamper blind credits over a Tor v3 .onion
+and redeeming them through `shared_admission` is a separate step that still needs a funded
+testnet address; nothing here exercises it.
 """
 
 from __future__ import annotations
@@ -96,7 +100,9 @@ def probe_dual_live_watchers(socks_port: int) -> dict:
         "schema": 1,
         "checked_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "network": "testnet",
-        "tor_routed": True,
+        # Every request above went through the SOCKS5 proxy this run started; the exit
+        # IP is not independently confirmed, so this names the proxy, not anonymity.
+        "socks_proxy_used": True,
         "watchers": [
             {"operator": "zec.rocks", "endpoint": f"{LWD_HOST}:{LWD_PORT}", "tip_height": lwd_tip},
             {"operator": "cipherscan", "endpoint": f"{CS_HOST}:{CS_PORT}", "tip_height": cs_tip},

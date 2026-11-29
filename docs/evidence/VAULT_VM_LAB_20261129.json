@@ -1,7 +1,29 @@
 {
-  "schema": 1,
-  "verified_at_utc": "2026-11-29T03:02:23Z",
-  "isolated_namespace_uid": 0,
+  "schema": 2,
+  "verified_at_utc": "2026-11-29T11:02:36Z",
+  "effective_uid": 0,
+  "namespaces": {
+    "user": {
+      "uid_map_rows": [
+        [
+          "0",
+          "1000",
+          "1"
+        ]
+      ],
+      "contained": true
+    },
+    "net": {
+      "inode": 4026534370,
+      "init_inode": null,
+      "interfaces": [
+        "lo"
+      ],
+      "contained": true
+    }
+  },
+  "signer_boundary": "separate process over AF_UNIX (CPVPN_SIGNING_VM=unix:<socket>)",
+  "scope": "functional proof of the vault-vm signing lifecycle and the Cypherpunk policy floor; not a proof of VM or hypervisor isolation, and no physical token, TPM, Qubes or KVM guest is exercised",
   "vault_vm_mode": "basic",
   "raw_identity_keys_remaining": 0,
   "lanes_certified": [
@@ -9,13 +31,21 @@
     "middle",
     "inner"
   ],
-  "initial_session_mldsa65_verified": true,
-  "rotated_session_mldsa65_verified": true,
+  "initial_session_leaf_sha256": {
+    "outer": "8d6b248831802291764d8bad4658d5a0c3b0e62f78f362268e48eb854a5aa4cb",
+    "middle": "cb610e1014e2d2cea3c00aa20e48d6a3f5c73e817cffb4726548b53965fc36e4",
+    "inner": "4e0cc9f9baf31d3e00d922d7bd654ab97b2e40bd1db2623e185b920f793ea1cd"
+  },
+  "rotated_session_leaf_sha256": {
+    "outer": "dd0d9a2851621e99359fa9d86faa1c78e7b23de50b1e0b80020dc7b33afd75f1",
+    "middle": "c942d76e25940c22cb7d68daf456762b288155fc0eb66d3244e3542cf31e1d2f",
+    "inner": "99b2f96f3baa8a31d0542a643851f066170753a5f40ceaebf437f11f90b9e789"
+  },
   "rotation_distinct": true,
   "wrong_passphrase_rejected": true,
+  "cypherpunk_environment": "synthetic SecurityEnvironment(hardware_keys=['Nitrokey 3'], tpm2_usable=True, kvm_available=True, signing_vm_configured=True)",
   "cypherpunk_max_layers": 5,
   "cypherpunk_relaxed_warning_count": 3,
   "cypherpunk_floor_rejections": 5,
-  "cypherpunk_floor_cases_tested": 5,
-  "passed": true
+  "cypherpunk_floor_cases_tested": 5
 }

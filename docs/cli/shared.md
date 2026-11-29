@@ -33,8 +33,9 @@ Public shared access is **disabled by default** pending protocol review.
   `HKDF-SHA-512 ⊕ HKDF-SHA3-512` combiner over `Ed25519` TLS 1.3 (`OP_NO_TICKET`),
   with mandatory multi-family PQ server confirmation (`ML-DSA-87` + `Ed25519` +
   FIPS 205 hash-based `SLH-DSA-SHA2-128f` when OpenSSL 3.5 is present).
-- **Composite access credits**: RFC 9578 RSA-PSS provides unconditionally
-  quantum-safe blinding unlinkability; when paired with an independent RFC 9576
+- **Composite access credits**: RFC 9578 RSA-PSS gives information-theoretic
+  blindness under the RSA-BSSA blinding step, so the issuer learns nothing from the
+  blinded request even against a quantum adversary; when paired with an independent RFC 9576
   PQ Epoch Stamper (`ML-DSA-87` + `SLH-DSA-SHA2-128f` + `Ed25519`), credit
   unforgeability resists both classical and quantum breaks of any single family
   (requiring non-collusion between the Checkout Attester and PQ Epoch Stamper).

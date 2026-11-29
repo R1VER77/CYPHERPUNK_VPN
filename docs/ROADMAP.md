@@ -1,6 +1,6 @@
 # cypherpunk_vpn roadmap
 
-Updated 19 November 2026. This is the public project roadmap. Items below are planned
+Updated 29 November 2026. This is the public project roadmap. Items below are planned
 unless explicitly marked complete; implementation, a passing laboratory test and a
 production security claim are separate milestones. The existing detailed design and
 validation documents remain the technical references.
@@ -33,7 +33,17 @@ of the validated checkpoint. It preserves the remaining main-plan acceptance gat
   load success (−6 to −7 points) and one unprotected sample window per arm; defaults stay.
   The [25 November follow-up](WF_REPLICATION.md#follow-up-on-25-november-2026) checks
   those samples, adds observer diagnostics and measures held-out mix-lane timing.
-  Cross-environment qualification remains open.
+  Two further frozen runs followed and the 20 November result did not reproduce: on
+  28 November (`19ee755`) both defended arms showed a statistically significant corrected
+  signal (9.2% both directions, Holm p 0.030; 10.4% and 12.9% upstream only). Five shaping
+  and transport changes followed, and the 29 November re-run (`545c42e`) brought every one
+  of the nine primary views to the 5.0% chance floor at Holm p 1.000, clearing the
+  classifier checks for the first time. Page-load success moved the wrong way in the same
+  run (227/240 and 228/240, paired CI95 −10.8 and −10.4 points against a −5 point gate),
+  and those losses track the 300-second session re-establishment rather than any site or
+  capacity limit, so the gate still fails and a make-before-break rotation is the open
+  work. Cross-environment qualification remains open, and no measurement to date covers a
+  second network or a second physical device.
 - [ ] Validate the busy-CPU fix on held-out days, networks and devices, with confidence
   intervals, negative results and load failures reported alongside positive results.
 - [ ] Expand beyond the current small closed-world experiment to larger monitored and
