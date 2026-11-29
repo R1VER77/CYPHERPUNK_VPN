@@ -3458,8 +3458,15 @@ mod tests {
 
         // The first failure disables the jitter and returns the nominal grid slot.
         let at = jitter.apply_with(t0 + step, None);
-        assert_eq!(at, t0 + step, "a failed draw must fall back to the bare grid");
-        assert_eq!(jitter.max_ns, 0, "the jitter must stay off once entropy failed");
+        assert_eq!(
+            at,
+            t0 + step,
+            "a failed draw must fall back to the bare grid"
+        );
+        assert_eq!(
+            jitter.max_ns, 0,
+            "the jitter must stay off once entropy failed"
+        );
         assert!(jitter.entropy_failed);
 
         // It stays off afterwards even when entropy comes back, so the stream cannot
