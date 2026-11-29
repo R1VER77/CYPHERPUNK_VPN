@@ -63,7 +63,17 @@ LEGACY_LINE_SUBSTRINGS = {
 
 def find_violations(root: Path = ROOT) -> list[str]:
     """Return `file:line: match` for any forbidden old name outside the allowlist."""
-    files = subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
+    # `--others --exclude-standard` also scans files that are new and not yet staged, so a
+    # fresh file cannot pass this gate locally and then fail it in CI once committed.
+    files = sorted(
+        set(
+            subprocess.check_output(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+                cwd=root,
+                text=True,
+            ).splitlines()
+        )
+    )
     violations = []
     for rel in files:
         if rel in HISTORICAL_FILES:

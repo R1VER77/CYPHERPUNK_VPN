@@ -287,6 +287,13 @@ change). All 720 capture windows were valid: kernel timestamps, zero drops, brac
 heartbeats, and underlay metadata audit passed. Aggregate record:
 [Evidence](evidence/WF_REPLICATION_WIRECLOCK_20261128.json).
 
+These figures describe commit `19ee755` only. Commit `545c42e` then changed five
+shaping and transport parameters in response to them (QUIC BBR with a 4 MiB initial
+window on the inner layers, `Pace::queue` 100 ms to 250 ms, the rotation drain and
+reconnect timings, the DNS pool and budget, and a new bounded `SlotJitter`), so they
+do not describe current behaviour. The re-measurement on that code is the next
+section.
+
 | Arm | Both directions | Upstream only | Downstream only | Loads succeeded | Median load | Unexpected protection windows |
 | --- | --- | --- | --- | ---: | ---: | ---: |
 | undefended | **99.6%** [98.8, 100.0] (Holm p 0.009) | 97.9% [95.4, 99.6] (0.009) | 98.8% [97.9, 99.6] (0.009) | 240/240 | 1.33 s | 0/240 |
@@ -297,6 +304,70 @@ What it shows:
 - `relay30` cleared capture validity, underlay audit, and sampled protection across all 240 windows (`all_sampled_protection_valid: true`).
 - Downstream-only accuracy dropped to chance (`5.4%` for `relay30`, `3.3%` for `relay5`, Holm p `0.919`).
 - A statistically significant residual upstream signal remains (`10.4%` on `relay30`, `12.9%` on `relay5`, Holm p `0.030` / `0.009`), and paired load success remained `-3.3` / `-4.2` percentage points below control (`-6.7` / `-7.9` lower site-cluster bound). Local acceptance therefore remains **failed** (`promotes_default: false`).
+
+## Wire-clock replication on 29 November 2026 (same cloud host, after the 28 November fixes)
+
+The same six-round, 720-attempt schedule ran again on `cypherpunk-build`, frozen from
+signed commit `545c42e`, analysed with 1,000 round-grouped permutations, with
+`firefox-esr` held throughout. All 720 capture windows were valid and the underlay
+metadata audit passed. Aggregate record:
+[Evidence](evidence/WF_REPLICATION_WIRECLOCK_20261129.json), derived from the raw run by
+[`tools/wf_aggregate.py`](../tools/wf_aggregate.py).
+
+| Arm | Both directions | Upstream only | Downstream only | Loads succeeded | Median load | Unexpected protection windows |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| undefended | **99.2%** [98.3, 100.0] (Holm p 0.009) | 96.3% [94.6, 98.3] (0.009) | 99.2% [98.3, 100.0] (0.009) | 240/240 | 1.29 s | 0/240 |
+| relay30 | **5.0%** [3.3, 6.7] (1.000) | **5.0%** [1.7, 9.2] (1.000) | **4.6%** [3.3, 5.8] (1.000) | 227/240 | 3.09 s | **0/240** |
+| relay5 | **5.0%** [2.5, 7.5] (1.000) | 5.8% [3.3, 9.6] (1.000) | 6.7% [3.8, 9.2] (1.000) | 228/240 | 2.96 s | 2/240 |
+
+What changed, against the 28 November run on `19ee755`:
+
+- **The residual upstream signal is gone.** Upstream-only accuracy fell from `10.4%` to
+  `5.0%` on `relay30` and from `12.9%` to `5.8%` on `relay5`, against a chance floor of
+  `5.0%`. Every one of the nine primary views now has a Holm-corrected p-value of
+  `1.000`, and every 95% round-bootstrap upper bound is within the `chance + 5` points
+  ceiling. For both arms `classifier_upper_bounds` and `no_unresolved_corrected_signal`
+  pass for the first time.
+- The positive control still works (`99.2%` both directions, `96.3%` upstream), so the
+  defended arms' scores are not an artifact of a broken attack.
+- **Load success did not improve; it got worse.** `relay30` fell from 232/240 to 227/240
+  (13 `TimeoutException`) and `relay5` from 230/240 to 228/240 (11 `TimeoutException`,
+  1 `WebDriverException`). The paired two-way cluster CI95 on the success difference
+  widened from `[-7.9, +0.0]` to `[-10.8, -1.2]` points for `relay30` and from
+  `[-9.2, -0.8]` to `[-10.4, -0.8]` for `relay5`, against a gate of `>= -5.0`. Median
+  successful load time improved slightly (`3.38` to `3.09` s, and `3.00` to `2.96` s).
+- Local acceptance therefore remains **failed** and `promotes_default` stays `false`
+  (the analyzer hardcodes `false`, so a pass here would not promote the default by
+  itself). `success_noninferiority` is now the only failing check for `relay30`;
+  `relay5` additionally still fails `all_sampled_protection_valid` on the same 2 of 240
+  windows as on 28 November.
+
+Attribution is narrower than the result looks. The five `545c42e` changes were applied
+together, so this run shows that the set of them removes the upstream signal; it does not
+apportion the effect between them. The `SlotJitter` mechanism argument (a ~61 us
+inter-arrival standard deviation dominating 4-16 us `fq` softirq jitter) is consistent
+with the outcome but was not isolated, and the softirq hypothesis was framed around a
+browser sharing client CPU cores while both runs used a dedicated host.
+
+### Why the remaining loads fail
+
+The failures are not spread uniformly. In this run every defended round recorded exactly
+**two** `reconnecting` events in the client core log and the undefended control recorded
+**none** - 12 reconnects across the six rounds of each defended arm, against 13 and 12
+lost loads. Each reconnect re-authenticates both layers immediately and reaches
+`tunnel_ready`, so the reconnect itself succeeds; what fails is the page that was in
+flight when the session was replaced, which then exhausts the harness's 30 s page-load
+timeout. Consistent with that, the lost loads concentrate on the slowest sites
+(`zoom.us` five times on `relay30`, then `tiktok.com`, `youtube.com`, `netflix.com`,
+`microsoft.com`), which are the ones most likely to be mid-load at any moment.
+
+Shortening the rotation drain to 50 ms and the clean reconnect to 20 ms in `545c42e`
+reduced the blackout but did not make rotation non-disruptive, and the load-success
+margin moved the wrong way. The remaining work is therefore a make-before-break
+rotation - establishing the replacement session and moving the carrier onto it before
+the old session closes - rather than further timeout tuning. Until that lands, the
+`-5` point load-success gate cannot pass, and the exact mechanism by which a replaced
+session kills an established inner connection is still to be pinned down.
 
 ### Next collection gates
 

@@ -1,0 +1,221 @@
+{
+ "schema": 1,
+ "date_utc": "2026-11-29",
+ "host": "cypherpunk-build (GCP europe-west4-a, n2-standard-8, single host / single network)",
+ "source_commit": "545c42ed4a3eef7d9af023ddd7189d7b4673ecf2",
+ "attempts": 720,
+ "permutations": 1000,
+ "status": "complete",
+ "local_acceptance": {
+  "status": "failed",
+  "checks": {
+   "positive_control": true,
+   "control_views_attackable": true,
+   "control_collection_valid": true,
+   "relay30": {
+    "classifier_upper_bounds": true,
+    "no_unresolved_corrected_signal": true,
+    "success_noninferiority": false,
+    "no_invalid_capture_windows": true,
+    "underlay_metadata_audit": true,
+    "all_sampled_protection_valid": true
+   },
+   "relay5": {
+    "classifier_upper_bounds": true,
+    "no_unresolved_corrected_signal": true,
+    "success_noninferiority": false,
+    "no_invalid_capture_windows": true,
+    "underlay_metadata_audit": true,
+    "all_sampled_protection_valid": false
+   }
+  },
+  "external_replication": "not_qualified",
+  "promotes_default": false,
+  "interpretation": "Sampled protection and one closed-world host/network experiment are not a general anonymity proof"
+ },
+ "paired_against_control": {
+  "relay30": {
+   "pairs": 240,
+   "success_difference": -0.05416666666666667,
+   "success_difference_site_cluster_ci95": [
+    -0.1,
+    -0.020833333333333332
+   ],
+   "success_difference_two_way_cluster_ci95": [
+    -0.10833333333333334,
+    -0.0125
+   ],
+   "both_successful_pairs": 227,
+   "paired_success_latency_difference_median": 1.8206310272216797
+  },
+  "relay5": {
+   "pairs": 240,
+   "success_difference": -0.05,
+   "success_difference_site_cluster_ci95": [
+    -0.08333333333333333,
+    -0.020833333333333332
+   ],
+   "success_difference_two_way_cluster_ci95": [
+    -0.10416666666666667,
+    -0.008333333333333333
+   ],
+   "both_successful_pairs": 228,
+   "paired_success_latency_difference_median": 1.5810134410858154
+  }
+ },
+ "variants": {
+  "undefended": {
+   "chance": 0.05,
+   "cost": {
+    "attempts": 240,
+    "success": 240,
+    "status_counts": {
+     "ok": 240
+    },
+    "successful_load_seconds_median": 1.285778284072876
+   },
+   "capture_windows_total": 240,
+   "invalid_capture_windows": 0,
+   "underlay_audit_failures": 0,
+   "unexpected_protection_windows": 0,
+   "views": {
+    "both": {
+     "accuracy": 0.9916666666666667,
+     "ci95_round_bootstrap": [
+      0.9833333333333333,
+      1.0
+     ],
+     "p_value": 0.000999000999000999,
+     "p_holm_all_nine_primary_views": 0.008991008991008992,
+     "evaluated": 240,
+     "excluded": 0
+    },
+    "upstream_only": {
+     "accuracy": 0.9625,
+     "ci95_round_bootstrap": [
+      0.9458333333333333,
+      0.9833333333333333
+     ],
+     "p_value": 0.000999000999000999,
+     "p_holm_all_nine_primary_views": 0.008991008991008992,
+     "evaluated": 240,
+     "excluded": 0
+    },
+    "downstream_only": {
+     "accuracy": 0.9916666666666667,
+     "ci95_round_bootstrap": [
+      0.9833333333333333,
+      1.0
+     ],
+     "p_value": 0.000999000999000999,
+     "p_holm_all_nine_primary_views": 0.008991008991008992,
+     "evaluated": 240,
+     "excluded": 0
+    }
+   }
+  },
+  "relay30": {
+   "chance": 0.05,
+   "cost": {
+    "attempts": 240,
+    "success": 227,
+    "status_counts": {
+     "ok": 227,
+     "TimeoutException": 13
+    },
+    "successful_load_seconds_median": 3.094506025314331
+   },
+   "capture_windows_total": 240,
+   "invalid_capture_windows": 0,
+   "underlay_audit_failures": 0,
+   "unexpected_protection_windows": 0,
+   "views": {
+    "both": {
+     "accuracy": 0.05,
+     "ci95_round_bootstrap": [
+      0.03333333333333333,
+      0.06666666666666667
+     ],
+     "p_value": 0.5484515484515484,
+     "p_holm_all_nine_primary_views": 1.0,
+     "evaluated": 240,
+     "excluded": 0
+    },
+    "upstream_only": {
+     "accuracy": 0.05,
+     "ci95_round_bootstrap": [
+      0.016666666666666666,
+      0.09166666666666666
+     ],
+     "p_value": 0.5474525474525475,
+     "p_holm_all_nine_primary_views": 1.0,
+     "evaluated": 240,
+     "excluded": 0
+    },
+    "downstream_only": {
+     "accuracy": 0.04583333333333333,
+     "ci95_round_bootstrap": [
+      0.03333333333333333,
+      0.058333333333333334
+     ],
+     "p_value": 0.6323676323676324,
+     "p_holm_all_nine_primary_views": 1.0,
+     "evaluated": 240,
+     "excluded": 0
+    }
+   }
+  },
+  "relay5": {
+   "chance": 0.05,
+   "cost": {
+    "attempts": 240,
+    "success": 228,
+    "status_counts": {
+     "ok": 228,
+     "TimeoutException": 11,
+     "WebDriverException": 1
+    },
+    "successful_load_seconds_median": 2.9630086421966553
+   },
+   "capture_windows_total": 240,
+   "invalid_capture_windows": 0,
+   "underlay_audit_failures": 0,
+   "unexpected_protection_windows": 2,
+   "views": {
+    "both": {
+     "accuracy": 0.05,
+     "ci95_round_bootstrap": [
+      0.025,
+      0.075
+     ],
+     "p_value": 0.5334665334665335,
+     "p_holm_all_nine_primary_views": 1.0,
+     "evaluated": 240,
+     "excluded": 0
+    },
+    "upstream_only": {
+     "accuracy": 0.058333333333333334,
+     "ci95_round_bootstrap": [
+      0.03333333333333333,
+      0.09583333333333334
+     ],
+     "p_value": 0.34965034965034963,
+     "p_holm_all_nine_primary_views": 1.0,
+     "evaluated": 240,
+     "excluded": 0
+    },
+    "downstream_only": {
+     "accuracy": 0.06666666666666667,
+     "ci95_round_bootstrap": [
+      0.0375,
+      0.09166666666666666
+     ],
+     "p_value": 0.2047952047952048,
+     "p_holm_all_nine_primary_views": 1.0,
+     "evaluated": 240,
+     "excluded": 0
+    }
+   }
+  }
+ }
+}
