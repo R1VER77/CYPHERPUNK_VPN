@@ -351,23 +351,49 @@ browser sharing client CPU cores while both runs used a dedicated host.
 
 ### Why the remaining loads fail
 
-The failures are not spread uniformly. In this run every defended round recorded exactly
-**two** `reconnecting` events in the client core log and the undefended control recorded
-**none** - 12 reconnects across the six rounds of each defended arm, against 13 and 12
-lost loads. Each reconnect re-authenticates both layers immediately and reaches
-`tunnel_ready`, so the reconnect itself succeeds; what fails is the page that was in
-flight when the session was replaced, which then exhausts the harness's 30 s page-load
-timeout. Consistent with that, the lost loads concentrate on the slowest sites
-(`zoom.us` five times on `relay30`, then `tiktok.com`, `youtube.com`, `netflix.com`,
-`microsoft.com`), which are the ones most likely to be mid-load at any moment.
+**The failures are not a property of the sites.** Every site that timed out loaded
+successfully at another offset in the same round: `gandi.net` failed at `+291.5 s` in
+round 1 and loaded in 18 resources at `+448.3 s`; `zoom.us` failed at `+635.3 s` and
+loaded at `+141.0 s`; in round 5 all three failing sites (`zoom.us`, `wordpress.org`,
+`github.com`) loaded cleanly later in the same round. What determines a failure is when
+the attempt started, not what it fetched. Protection also held throughout: the 1,612
+samples of `protection.jsonl` show `protected` / `connected` with all evidence fresh for
+the whole 807-second round, so nothing leaked and the kill switch never tripped.
+
+Two separate mechanisms account for the losses, and only one of them is a defect.
+
+1. **Session replacement, in round 1.** Each defended round recorded exactly two
+   `reconnecting` events and the control recorded none. The session deadline is
+   `life.min(session_seconds)` with `session_seconds = 300` (`src/config.rs:660`, capped
+   to `1..=300` at `:198`), so a connected client re-establishes the whole chain roughly
+   every five minutes. Round 1's two failures fall at `+291.5 s` and `+635.3 s`, either
+   side of those deadlines, and its exit log shows three sessions with
+   `next_hop_lost: false` and `next_hop index 0` throughout - the exit never changed, so
+   this is session-key renewal, not exit rotation. Each reconnect re-authenticates both
+   layers and reaches `tunnel_ready` immediately, so the reconnect itself succeeds; what
+   dies is the page that was in flight.
+
+2. **Over-capacity backpressure, in round 5.** Round 5's three failures sit inside one
+   session whose exit recorded `rate_dropped: 8741`, where every other session in both
+   sampled rounds recorded `0`. This is not the rate limiter misfiring: the signed
+   profile allows 100,000 packets/s and 100 MB/s (`RATE_PACKETS` and `RATE_BYTES` in
+   `tools/provision.py`), about 25 times the `fast` class's 4,000 packet/s wire rate. A
+   clocked tunnel carries at most `4,000 x 1,448` bytes/s, about 46 Mbit/s, while the
+   exit's own uplink is an order of magnitude faster, so a burst of parallel resources
+   from a nearby CDN arrives faster than the constant-rate tunnel can forward it and the
+   excess has to be dropped. That is how a constant-rate tunnel signals congestion to
+   the TCP connections inside it; it is the cost of the shape, not a bug, though it is
+   sharp enough here to exhaust a 30 s page-load budget.
 
 Shortening the rotation drain to 50 ms and the clean reconnect to 20 ms in `545c42e`
-reduced the blackout but did not make rotation non-disruptive, and the load-success
-margin moved the wrong way. The remaining work is therefore a make-before-break
+reduced the blackout but did not make replacement non-disruptive, and the load-success
+margin moved the wrong way. The next step for mechanism 1 is a make-before-break
 rotation - establishing the replacement session and moving the carrier onto it before
-the old session closes - rather than further timeout tuning. Until that lands, the
-`-5` point load-success gate cannot pass, and the exact mechanism by which a replaced
-session kills an established inner connection is still to be pinned down.
+the old session closes - rather than further timeout tuning; the exact reason a replaced
+session kills an already-established inner connection is still to be pinned down, and
+the reconnect events carry no timestamps, which is the first thing to fix. Mechanism 2
+is a capacity argument that belongs in the published trade-off rather than in a patch.
+Until mechanism 1 is addressed the `-5` point load-success gate cannot pass.
 
 ### Next collection gates
 
