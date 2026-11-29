@@ -277,6 +277,27 @@ availability investigation before wider testing. The aggregate record includes
 the original archive integrity check, the two timing holdouts and both pilot
 arms. [Evidence](evidence/PRIVACY_FOLLOWUP_20261125.json)
 
+## Wire-clock replication on 28 November 2026 (cloud host)
+
+The full six-round, 720-attempt schedule ran to completion on `cypherpunk-build`
+(`europe-west4-a`, `n2-standard-8`, single host and network), frozen from signed commit
+`19ee755` and analysed with 1,000 round-grouped permutations (with `firefox-esr` held
+against `unattended-upgrades` after an earlier run halted cleanly on an executable-hash
+change). All 720 capture windows were valid: kernel timestamps, zero drops, bracketed
+heartbeats, and underlay metadata audit passed. Aggregate record:
+[Evidence](evidence/WF_REPLICATION_WIRECLOCK_20261128.json).
+
+| Arm | Both directions | Upstream only | Downstream only | Loads succeeded | Median load | Unexpected protection windows |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| undefended | **99.6%** [98.8, 100.0] (Holm p 0.009) | 97.9% [95.4, 99.6] (0.009) | 98.8% [97.9, 99.6] (0.009) | 240/240 | 1.33 s | 0/240 |
+| relay30 | 9.2% [7.1, 10.8] (0.030) | 10.4% [7.1, 14.6] (0.030) | **5.4%** [3.8, 7.5] (0.919) | 232/240 | 3.38 s | **0/240** |
+| relay5 | 9.2% [7.1, 10.8] (0.030) | 12.9% [9.2, 16.3] (0.009) | **3.3%** [1.7, 4.6] (0.919) | 230/240 | 3.00 s | 2/240 |
+
+What it shows:
+- `relay30` cleared capture validity, underlay audit, and sampled protection across all 240 windows (`all_sampled_protection_valid: true`).
+- Downstream-only accuracy dropped to chance (`5.4%` for `relay30`, `3.3%` for `relay5`, Holm p `0.919`).
+- A statistically significant residual upstream signal remains (`10.4%` on `relay30`, `12.9%` on `relay5`, Holm p `0.030` / `0.009`), and paired load success remained `-3.3` / `-4.2` percentage points below control (`-6.7` / `-7.9` lower site-cluster bound). Local acceptance therefore remains **failed** (`promotes_default: false`).
+
 ### Next collection gates
 
 - Repeat the full counterbalanced schedule across at least three days, two
