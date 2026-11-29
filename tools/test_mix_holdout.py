@@ -1,10 +1,11 @@
 """Guard the timing holdout against ambiguous and split-crossing ground truth."""
 
+from pathlib import Path
 import unittest
 
 import gpa
 from mix_holdout import align, margin_checks, score_phase, timing_sensitivity
-from mix_qualification import OBSERVERS, qualify
+from mix_qualification import OBSERVERS, attempt_ledger, attempt_region, qualify
 
 
 class MixHoldoutTests(unittest.TestCase):
@@ -120,3 +121,65 @@ class MixHoldoutTests(unittest.TestCase):
         trial = self.trials()[0]
         with self.assertRaisesRegex(ValueError, "duplicate capture"):
             qualify([trial, trial])
+
+    def test_the_result_records_which_attempts_it_used_and_which_it_left_out(self):
+        """A manifest may legitimately name fewer trials than were run; the result says so.
+
+        The gate needs one passing trial per region, so choosing among attempts is
+        allowed - but it must be disclosed by the output rather than by the prose
+        around it.
+        """
+        import json
+        import tempfile
+
+        trials = self.trials()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            # Three attempts the manifest uses, named the way the runners name them.
+            for trial, token in zip(trials, ("US", "EU", "ASIA"), strict=True):
+                seed = trial["report"]["timing_margin_trial"]["seed"]
+                (directory / f"SHARED_ACCESS_GCP_{token}_2026112{seed}.json").write_text(json.dumps(trial["report"]))
+            # One earlier failed attempt in the same region, not named by the manifest.
+            failed = json.loads(json.dumps(trials[2]["report"]))
+            failed["capture_sha256"] = "earlier-asia-attempt"
+            failed["timing_margin_trial"]["passed"] = False
+            failed["timing_margin_trial"]["checks"] = {"coverage": True, "worst_window_margin": False}
+            (directory / "SHARED_ACCESS_GCP_ASIA_20261128_R2.json").write_text(json.dumps(failed))
+            # A file that is not a single trial at all must not become a phantom attempt.
+            (directory / "SHARED_ACCESS_GCP_QUALIFICATION_20261130.json").write_text(json.dumps({"schema": 1}))
+
+            result = qualify(trials, attempts_dir=directory)
+
+        self.assertEqual(result["attempts_total"], 4)
+        self.assertEqual(len(result["attempts_considered"]), 3)
+        excluded = result["attempts_excluded"]
+        self.assertEqual(len(excluded), 1)
+        self.assertEqual(excluded[0]["report"], "SHARED_ACCESS_GCP_ASIA_20261128_R2.json")
+        self.assertEqual(excluded[0]["region"], "asia-southeast1")
+        self.assertFalse(excluded[0]["passed"])
+        self.assertEqual(excluded[0]["failed_checks"], ["worst_window_margin"])
+        # Membership follows the capture digest, so a renamed copy of a used report does
+        # not reappear as a separate excluded attempt.
+        self.assertEqual(
+            {row["report"] for row in result["attempts_considered"]} & {row["report"] for row in excluded},
+            set(),
+        )
+        # Without a directory the ledger is absent rather than empty: "not recorded" and
+        # "no other attempts exist" are different claims.
+        self.assertNotIn("attempts_excluded", qualify(trials))
+
+    def test_attempt_regions_come_from_the_runner_naming_and_are_none_otherwise(self):
+        self.assertEqual(attempt_region(Path("SHARED_ACCESS_GCP_US_20261126.json")), "us-central1")
+        self.assertEqual(attempt_region(Path("SHARED_ACCESS_GCP_EU_20261127_R2.json")), "europe-west3")
+        self.assertEqual(attempt_region(Path("SHARED_ACCESS_GCP_ASIA_20261130.json")), "asia-southeast1")
+        self.assertIsNone(attempt_region(Path("SHARED_ACCESS_LAB_20261125.json")))
+
+    def test_an_unreadable_attempt_is_skipped_not_counted(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "SHARED_ACCESS_GCP_US_broken.json").write_text("{ truncated")
+            (directory / "SHARED_ACCESS_GCP_EU_noTrial.json").write_text('{"capture_sha256": "x"}')
+            considered, excluded = attempt_ledger(directory, set())
+            self.assertEqual((considered, excluded), ([], []))

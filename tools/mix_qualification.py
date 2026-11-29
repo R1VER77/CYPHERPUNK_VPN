@@ -13,6 +13,13 @@ OBSERVERS = ("timing_sensitivity", "prior_timing_sensitivity", "combined_timing_
 REGIONS = frozenset({"us-central1", "europe-west3", "asia-southeast1"})
 BOOTSTRAP_SAMPLES = 10000
 
+# The gate needs one passing trial per region, so a manifest legitimately names fewer
+# trials than were run. Which attempts were left out is part of the result, not a matter
+# for the prose around it: the qualifying manifest was once edited from a failed trial to
+# a passing one in the same commit as unrelated work, and nothing in the output said so.
+ATTEMPT_GLOB = "SHARED_ACCESS_GCP_*.json"
+ATTEMPT_REGIONS = {"US": "us-central1", "EU": "europe-west3", "ASIA": "asia-southeast1"}
+
 
 def trial_day(report):
     """Use the recorded UTC day even when a runner reports a local offset."""
@@ -41,7 +48,42 @@ def upper_bound(captures):
     return dict(top1=score, events=attempts, upper_95=max(wilson, samples[math.ceil(0.95 * BOOTSTRAP_SAMPLES) - 1]))
 
 
-def qualify(trials):
+def attempt_region(path):
+    """The region an attempt report is named for, or None when its name does not say."""
+    for token, region in ATTEMPT_REGIONS.items():
+        if f"_GCP_{token}_" in path.name:
+            return region
+    return None
+
+
+def attempt_ledger(directory, used_digests):
+    """Every trial report in `directory`, split into the ones this manifest used and the rest.
+
+    A report is matched by its `capture_sha256`, not by its path, so renaming or copying a
+    file cannot move an attempt between the two lists.
+    """
+    considered, excluded = [], []
+    for path in sorted(Path(directory).glob(ATTEMPT_GLOB)):
+        try:
+            doc = json.loads(path.read_text())
+            trial = doc["timing_margin_trial"]
+            digest = doc["capture_sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # an aggregate or qualification file, not a single trial
+        row = dict(
+            report=path.name,
+            region=attempt_region(path),
+            utc_day=str(trial_day(doc)),
+            seed=trial.get("seed"),
+            passed=bool(trial.get("passed")),
+            failed_checks=sorted(k for k, ok in (trial.get("checks") or {}).items() if not ok),
+            mix_seconds=(doc.get("mix") or {}).get("mix_seconds"),
+        )
+        (considered if digest in used_digests else excluded).append(row)
+    return considered, excluded
+
+
+def qualify(trials, *, attempts_dir=None):
     """Aggregate run evidence without treating repeated or sparse trials as qualification."""
     if not trials:
         raise ValueError("at least one trial is required")
@@ -73,7 +115,7 @@ def qualify(trials):
         result["each_block_at_most_8_percent"] = block_margin
         result["passed"] = block_margin and result["upper_95"] < 0.1
         observers[observer] = result
-    return dict(
+    result = dict(
         schema=1,
         scope="timing-margin mix pilot; GCP remains one provider",
         trials=len(rows),
@@ -81,6 +123,12 @@ def qualify(trials):
         observers=observers,
         passed=all(checks.values()) and all(result["passed"] for result in observers.values()),
     )
+    if attempts_dir is not None:
+        considered, excluded = attempt_ledger(attempts_dir, {report["capture_sha256"] for report in rows})
+        result["attempts_considered"] = considered
+        result["attempts_excluded"] = excluded
+        result["attempts_total"] = len(considered) + len(excluded)
+    return result
 
 
 def main():
@@ -88,15 +136,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, help="JSON list of objects with region and report path")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--attempts-dir",
+        type=Path,
+        help="directory of trial reports to record as the attempt ledger (default: the directory --out is written to)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing --out (refused by default so a qualification result is never replaced silently)",
+    )
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     trials = [
         dict(region=row["region"], report=json.loads((args.manifest.parent / row["report"]).read_text()))
         for row in manifest
     ]
-    result = qualify(trials)
-    with args.out.open("x") as out:
-        out.write(json.dumps(result, indent=2) + "\n")
+    attempts_dir = args.attempts_dir if args.attempts_dir is not None else args.out.parent
+    result = qualify(trials, attempts_dir=attempts_dir if attempts_dir.is_dir() else None)
+    # Refusing to overwrite is right - this file is evidence - but `open("x")` made a
+    # re-run fail with a bare FileExistsError and no way through, so a second attempt
+    # had to delete the previous result by hand.
+    if args.out.exists() and not args.force:
+        raise SystemExit(
+            f"{args.out} already exists; move it aside or pass --force to replace it "
+            "(the previous result is evidence, so it is not overwritten by default)"
+        )
+    args.out.write_text(json.dumps(result, indent=2) + "\n")
     if not result["passed"]:
         raise SystemExit(1)
 

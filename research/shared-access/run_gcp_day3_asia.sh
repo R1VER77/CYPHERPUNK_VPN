@@ -19,6 +19,22 @@ if [[ "$TODAY_UTC" < "2026-11-30" ]]; then
   exit 1
 fi
 
+REPORT_REMOTE="/tmp/SHARED_ACCESS_GCP_ASIA_20261130.json"
+REPORT_LOCAL="$ROOT/docs/evidence/SHARED_ACCESS_GCP_ASIA_20261130.json"
+
+# A failed gate is a result, not an absence of one, and every exit path below runs the
+# cleanup trap, which deletes the VM the report is sitting on. Collect it first, on
+# success and on failure alike, and say plainly when there is nothing to collect.
+collect_report() {
+  if "$GCLOUD" compute scp "$VM:$REPORT_REMOTE" "$REPORT_LOCAL" \
+      --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap 2>/dev/null; then
+    echo "Collected trial report to $REPORT_LOCAL"
+    "$ROOT/.venv/bin/python" "$ROOT/tools/mix_trial_summary.py" "$REPORT_LOCAL" || true
+  else
+    echo "WARNING: no report at $VM:$REPORT_REMOTE to collect." >&2
+  fi
+}
+
 cleanup() {
   echo "=== Tearing down disposable $VM and restarting cypherpunk-build ==="
   "$GCLOUD" compute instances delete "$VM" --project="$PROJECT" --zone="$ZONE" --quiet 2>/dev/null || true
@@ -51,8 +67,17 @@ TARBALL="/tmp/cpvpn-day3-src.tar.gz"
 git -C "$ROOT" archive --format=tar.gz -o "$TARBALL" HEAD
 "$GCLOUD" compute scp "$TARBALL" "$VM:/tmp/cpvpn-src.tar.gz" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
 rm -f "$TARBALL"
+# Empty means "build Katzenpost from the pinned third_party source on the VM", which the
+# remote step below does. A non-empty value that does not hold kpclientd used to be
+# skipped silently, so the upload never happened and the remote mix_lab ran against an
+# empty /kp/bin mount: a "qualification" without the intended binaries. Fail loudly.
 KP_BIN_LOCAL="${KP_BIN_LOCAL:-}"
-if [ -n "$KP_BIN_LOCAL" ] && [ -x "$KP_BIN_LOCAL/kpclientd" ]; then
+if [ -n "$KP_BIN_LOCAL" ]; then
+  if [ ! -x "$KP_BIN_LOCAL/kpclientd" ]; then
+    echo "KP_BIN_LOCAL=$KP_BIN_LOCAL holds no executable kpclientd." >&2
+    echo "Point it at a directory with prebuilt Katzenpost binaries, or unset it to build from source on the VM." >&2
+    exit 2
+  fi
   tar -C "$KP_BIN_LOCAL" -czf /tmp/kp-bin.tar.gz .
   "$GCLOUD" compute scp /tmp/kp-bin.tar.gz "$VM:/tmp/kp-bin.tar.gz" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
   rm -f /tmp/kp-bin.tar.gz
@@ -69,7 +94,21 @@ sudo docker run --rm --privileged \
   -v /tmp/trial-asia:/out \
   cpvpn-mixlab:2 \
   python3 /lab/tools/mix_lab.py --bin /kp/bin --out /out --profile timing-margin --seed "$SEED_ARG" --mix-seconds 1800 --baseline-seconds 300
+# mix_holdout writes its report before exiting nonzero on a failed gate, so capture the
+# code rather than letting `set -e` abort: the report has to survive to be collected.
+# Both prior asia attempts missed worst_window_margin by a single hit and their reports
+# were lost exactly here.
+set +e
 python3 /tmp/repo/tools/mix_holdout.py /tmp/trial-asia --out /tmp/SHARED_ACCESS_GCP_ASIA_20261130.json --require-margin
+holdout_rc=$?
+set -e
+echo "$holdout_rc" > /tmp/run_asia.holdout_rc
+if [ "$holdout_rc" -ne 0 ]; then
+  echo "mix_holdout gate FAILED (rc=$holdout_rc); report kept at /tmp/SHARED_ACCESS_GCP_ASIA_20261130.json" >&2
+  # Keep the raw trial directory too: it is the only copy of the measurement.
+  sudo rm -rf /tmp/kp-bin /tmp/repo /tmp/cpvpn-src.tar.gz /tmp/kp-bin.tar.gz
+  exit "$holdout_rc"
+fi
 sudo rm -rf /tmp/trial-asia /tmp/kp-bin /tmp/repo /tmp/cpvpn-src.tar.gz /tmp/kp-bin.tar.gz
 RUNEOF
 chmod +x /tmp/remote_run_asia.sh
@@ -104,6 +143,7 @@ for i in $(seq 1 80); do
   elif [ "$rc" != "PENDING" ] && [ "$rc" != "SSH_RETRY" ]; then
     echo "Detached Day 3 trial FAILED with rc=$rc" >&2
     "$GCLOUD" compute ssh "$VM" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap --command="tail -n 60 /tmp/run_asia.log" || true
+    collect_report
     exit 1
   fi
   if (( i % 4 == 0 )); then
@@ -114,12 +154,15 @@ done
 rc_final="$("$GCLOUD" compute ssh "$VM" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap --command="cat /tmp/run_asia.rc 2>/dev/null || echo TIMEOUT" | tr -d '\r\n')"
 if [ "$rc_final" != "0" ]; then
   echo "Day 3 trial did not succeed (status: $rc_final)" >&2
+  collect_report
   exit 1
 fi
 
-"$GCLOUD" compute scp "$VM:/tmp/SHARED_ACCESS_GCP_ASIA_20261130.json" \
-  "$ROOT/docs/evidence/SHARED_ACCESS_GCP_ASIA_20261130.json" \
-  --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
+collect_report
+if [ ! -s "$REPORT_LOCAL" ]; then
+  echo "Day 3 trial reported success but produced no report at $REPORT_LOCAL." >&2
+  exit 1
+fi
 
 echo "=== 5. Run 3-day mix_qualification.py ==="
 cat > /tmp/gcp-3day-manifest.json <<EOF
@@ -129,7 +172,11 @@ cat > /tmp/gcp-3day-manifest.json <<EOF
   {"region": "asia-southeast1", "report": "$ROOT/docs/evidence/SHARED_ACCESS_GCP_ASIA_20261130.json"}
 ]
 EOF
+# --attempts-dir records every trial report in docs/evidence/, split into the ones this
+# manifest used and the ones it did not, so the attempt count per region is in the result
+# rather than only in the audit dossier's prose.
 "$ROOT/.venv/bin/python" "$ROOT/tools/mix_qualification.py" /tmp/gcp-3day-manifest.json \
-  --out "$ROOT/docs/evidence/SHARED_ACCESS_GCP_QUALIFICATION_20261130.json"
+  --out "$ROOT/docs/evidence/SHARED_ACCESS_GCP_QUALIFICATION_20261130.json" \
+  --attempts-dir "$ROOT/docs/evidence"
 rm -f /tmp/gcp-3day-manifest.json
 echo "=== DAY 3 QUALIFICATION PASSED ==="
