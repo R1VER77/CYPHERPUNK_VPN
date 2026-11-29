@@ -120,6 +120,78 @@ def agreement_path():
     return config_dir() / "agreement.json"
 
 
+def security_mode_path():
+    """Where this user's selected security mode (Basic / Advanced / Cypherpunk) is kept."""
+    return config_dir() / "security-mode.json"
+
+
+def security_level_state():
+    """Detect hardware keys / VM isolation and return Basic, Advanced, and Cypherpunk mode status."""
+    import vault_vm
+
+    env = vault_vm.detect_security_environment()
+    report = vault_vm.evaluate_tiers(env)
+    saved = None
+    try:
+        raw = json.loads(security_mode_path().read_text())
+        if isinstance(raw, dict) and raw.get("schema") == SCHEMA and isinstance(raw.get("mode"), str):
+            mode = vault_vm.normalize_tier_id(raw["mode"])
+            custom = raw.get("custom") if mode == "cypherpunk" else None
+            eval_info = vault_vm.validate_cypherpunk_custom(custom) if mode == "cypherpunk" else None
+            saved = dict(
+                mode=mode,
+                custom=eval_info["settings"] if eval_info else None,
+                warnings=eval_info["warnings"] if eval_info else [],
+                utmost_layers_active=eval_info["utmost_layers_active"] if eval_info else None,
+                utmost_layers_total=eval_info["utmost_layers_total"] if eval_info else None,
+                saved_at=raw.get("saved_at"),
+            )
+    except (FileNotFoundError, ValueError, vault_vm.VaultVmError):
+        saved = None
+    return dict(schema=SCHEMA, saved=saved, **report)
+
+
+def security_level_select(mode, custom_stream=None):
+    """Validate and persist Basic, Advanced, or Cypherpunk mode (with bounded Cypherpunk overrides)."""
+    import vault_vm
+
+    custom = None
+    if custom_stream is not None:
+        raw = custom_stream.read(4097)
+        if len(raw) > 4096:
+            raise Refused("custom_settings_too_large")
+        text = raw.strip()
+        if text:
+            try:
+                custom = json.loads(text)
+            except ValueError:
+                raise Refused("invalid_custom_settings") from None
+    env = vault_vm.detect_security_environment()
+    try:
+        chosen = vault_vm.select_tier(mode, env, custom=custom)
+    except vault_vm.VaultVmError as e:
+        raise Refused(str(e)) from None
+    record = dict(
+        schema=SCHEMA,
+        mode=chosen["id"],
+        protection_mode=chosen["protection_mode"],
+        custom=chosen["custom"],
+        warnings=chosen["warnings"],
+        saved_at=now(),
+    )
+    write_private(security_mode_path(), json.dumps(record, indent=1) + "\n")
+    report = vault_vm.evaluate_tiers(env)
+    saved = dict(
+        mode=chosen["id"],
+        custom=chosen["custom"],
+        warnings=chosen["warnings"],
+        utmost_layers_active=(chosen.get("custom_evaluation") or {}).get("utmost_layers_active"),
+        utmost_layers_total=(chosen.get("custom_evaluation") or {}).get("utmost_layers_total"),
+        saved_at=record["saved_at"],
+    )
+    return dict(schema=SCHEMA, saved=saved, selected=chosen, **report)
+
+
 def agreement_version(value):
     """The agreement's version (the SHA-256 of its documents), or refused."""
     if not isinstance(value, str) or not AGREEMENT_VERSION.fullmatch(value):
@@ -546,6 +618,10 @@ def main(argv=None):
     g = sub.add_parser("agreement")
     g.add_argument("action", choices=("state", "accept"))
     g.add_argument("version")
+    sl = sub.add_parser("security-level")
+    sl.add_argument("action", choices=("state", "select"))
+    sl.add_argument("mode", nargs="?")
+    sl.add_argument("--custom-stdin", action="store_true")
     b = sub.add_parser("build")
     b.add_argument("--order", required=True)
     b.add_argument("--hours", type=int, default=8)
@@ -557,7 +633,11 @@ def main(argv=None):
                       remove=lambda: remove(a.key), signin=lambda: sign_in(a.server),
                       agreement=lambda: (agreement_accept if a.action == "accept" else agreement_state)(a.version),
                       assist=lambda: assist(not a.no_model), fix=lambda: fix(a.action, a.server),
-                      )[a.command]()  # fmt: skip
+                      )[a.command]() if a.command != "security-level" else (
+                          security_level_state()
+                          if a.action == "state"
+                          else security_level_select(a.mode, sys.stdin if a.custom_stdin else None)
+                      )  # fmt: skip
         print(json.dumps(result))
         return 0
     except Refused as e:

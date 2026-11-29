@@ -2643,12 +2643,17 @@ def build_parser():
     doc.add_argument("--check-egress", action="store_true", help="also show the public address seen outside the tunnel")
     sl = s.add_parser(
         "security-level",
-        help="detect hardware keys / VM isolation and inspect or select Standard, Safer, or Safest protection",
+        help="detect hardware keys / VM isolation and inspect or select Basic, Advanced, or Cypherpunk mode",
     )
     sl.add_argument(
         "--select",
-        choices=["standard", "safer", "safest"],
-        help="save the selected protection tier in preferences (refuses unavailable hardware tiers)",
+        choices=["basic", "advanced", "cypherpunk", "standard", "safer", "safest"],
+        help="save the selected protection mode in preferences (refuses unavailable hardware/VM modes)",
+    )
+    sl.add_argument(
+        "--custom",
+        metavar="JSON",
+        help="JSON object of bounded utmost-protection custom overrides (Cypherpunk mode only; refuses weakening below Advanced mode)",
     )
     s.add_parser("rotate", help="rotate the short-lived session certificates now")
     s.add_parser("guard", help="(re)apply the boot-time kill switch (used by cypherpunk-vpn-guard.service)")
@@ -3246,23 +3251,32 @@ def dispatch(a):
         env = vault_vm.detect_security_environment()
         report = vault_vm.evaluate_tiers(env)
         selected = None
+        custom_cfg = json.loads(a.custom) if getattr(a, "custom", None) else None
         if a.select:
             root_guard(a.lab)
-            selected = vault_vm.select_tier(a.select, env)
+            selected = vault_vm.select_tier(a.select, env, custom=custom_cfg)
             state = a.state.resolve()
             prefs = read_json_private(state / "preferences.json", {})
             prefs["security_level"] = selected["id"]
             prefs["protection_mode"] = selected["protection_mode"]
+            if selected["custom"] is not None:
+                prefs["cypherpunk_custom"] = selected["custom"]
+            else:
+                prefs.pop("cypherpunk_custom", None)
             save(state / "preferences.json", prefs)
+        elif custom_cfg is not None:
+            raise ValueError("--custom requires --select cypherpunk")
         lines = [
-            "Recommended tier: %s (hardware keys detected: %d)"
+            "Recommended mode: %s (hardware keys detected: %d)"
             % (report["recommended"], report["detected"]["hardware_keys_count"])
         ]
         for tier in report["tiers"]:
             tag = "available" if tier["available"] else "needs: " + "; ".join(tier["missing"])
-            lines.append("  %-8s [%s] %s" % (tier["id"], tag, tier["name"]))
+            lines.append("  %-10s [%s] %s" % (tier["id"], tag, tier["name"]))
         if selected is not None:
-            lines.append("Saved security level: %s" % selected["id"])
+            lines.append("Saved security mode: %s" % selected["id"])
+            for warn in selected.get("warnings") or []:
+                lines.append("  WARNING: %s" % warn)
         emit(a, "\n".join(lines), **report, selected=selected)
     elif a.action == "reset":
         root_guard(a.lab)

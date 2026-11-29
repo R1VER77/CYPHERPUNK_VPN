@@ -340,6 +340,43 @@ class DesktopSetup(unittest.TestCase):
             self.assertEqual(desktop_setup.main(["agreement", "accept", "x"]), 1)
         self.assertEqual(json.loads(out.getvalue())["error"], "invalid_agreement_version")
 
+    def test_security_level_modes_and_cypherpunk_custom_floor(self):
+        import vault_vm
+
+        env_full = vault_vm.SecurityEnvironment(
+            hardware_keys=("Nitrokey 3",),
+            tpm2_usable=True,
+            qubes_available=False,
+            kvm_available=True,
+            signing_vm_configured=True,
+        )
+        with mock.patch.object(vault_vm, "detect_security_environment", return_value=env_full):
+            st = desktop_setup.security_level_state()
+            self.assertEqual(st["recommended"], "cypherpunk")
+            self.assertEqual([t["id"] for t in st["tiers"]], ["basic", "advanced", "cypherpunk"])
+            self.assertIsNone(st["saved"])
+
+            # Select Basic mode cleanly
+            r_basic = desktop_setup.security_level_select("basic")
+            self.assertEqual(r_basic["saved"]["mode"], "basic")
+            self.assertEqual(os.stat(desktop_setup.security_mode_path()).st_mode & 0o777, 0o600)
+
+            # Select Cypherpunk mode with bounded relaxation -> saved with warnings
+            r_cp = desktop_setup.security_level_select(
+                "cypherpunk",
+                io.StringIO(json.dumps({"hop_topology": "two_hop_pinned"})),
+            )
+            self.assertEqual(r_cp["saved"]["mode"], "cypherpunk")
+            self.assertEqual(r_cp["saved"]["utmost_layers_active"], 4)
+            self.assertGreaterEqual(len(r_cp["saved"]["warnings"]), 2)
+
+            # Attempting to weaken below Advanced mode fails closed
+            with self.assertRaises(desktop_setup.Refused):
+                desktop_setup.security_level_select(
+                    "cypherpunk",
+                    io.StringIO(json.dumps({"hop_topology": "single_hop"})),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

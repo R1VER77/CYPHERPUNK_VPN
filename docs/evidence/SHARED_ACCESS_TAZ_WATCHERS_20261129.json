@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "checked_at_utc": "2026-11-29T02:52:20Z",
+  "network": "testnet",
+  "tor_routed": true,
+  "watchers": [
+    {
+      "operator": "zec.rocks",
+      "endpoint": "testnet.zec.rocks:443",
+      "tip_height": 4676357
+    },
+    {
+      "operator": "cipherscan",
+      "endpoint": "api.testnet.cipherscan.app:443",
+      "tip_height": 4676357
+    }
+  ],
+  "verified_block_height": 4676347,
+  "verified_block_hash": "00002bbd4a02d536be905a93b901af02a571cd6dd15d7c2d03220422cc571c87",
+  "independent_agreement": true,
+  "status": "dual_watchers_verified_awaiting_funded_taz_txid"
+}

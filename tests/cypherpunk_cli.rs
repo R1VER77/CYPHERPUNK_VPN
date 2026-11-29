@@ -207,7 +207,10 @@ fn help_pages_are_built_in_and_unknown_topics_fail() {
     assert!(text(&s.cpvpn(&["enroll", "--help"])).contains("--replace"));
     assert!(text(&s.cpvpn(&["--help"])).contains(r"/____/_/"));
     assert!(text(&s.cpvpn(&["help"])).contains(r"/____/_/"));
-    assert!(text(&s.cpvpn(&["security-level", "--help"])).contains("Standard"));
+    let sl_help = text(&s.cpvpn(&["security-level", "--help"]));
+    assert!(sl_help.contains("Basic mode"));
+    assert!(sl_help.contains("Advanced mode"));
+    assert!(sl_help.contains("Cypherpunk mode"));
     assert_eq!(s.cpvpn(&["help", "nope"]).status.code(), Some(2));
     assert_eq!(s.log("ctl.log"), "", "help never runs the controller");
 }

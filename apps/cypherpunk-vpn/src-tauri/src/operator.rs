@@ -13,8 +13,17 @@ use std::sync::{Arc, Mutex};
 const HELPER: &str = "/opt/cypherpunk-vpn/bin/cpvpn-desktop";
 const RESPONSE_LIMIT: usize = 256 * 1024;
 const REQUEST_LIMIT: usize = 64 * 1024;
+const CUSTOM_LIMIT: usize = 4096;
 const EVENT_LIMIT: usize = 400;
 const HOURS: [u8; 7] = [2, 4, 6, 8, 12, 16, 24];
+
+pub fn security_mode(value: &str) -> Result<(), String> {
+    if matches!(value, "basic" | "advanced" | "cypherpunk") {
+        Ok(())
+    } else {
+        Err("invalid_security_mode".into())
+    }
+}
 
 pub fn provider_key(value: &str) -> Result<(), String> {
     let ok = (1..=16).contains(&value.len())
@@ -130,6 +139,37 @@ pub fn export(request: &str) -> Result<String, String> {
     }
     let output = child.wait_with_output().map_err(|_| "helper_unavailable")?;
     checked_json(&output.stdout)
+}
+
+/// Select Basic, Advanced, or Cypherpunk mode (with optional bounded Cypherpunk custom JSON).
+pub fn security_level_select(mode: &str, custom: Option<&str>) -> Result<String, String> {
+    security_mode(mode)?;
+    if let Some(raw) = custom {
+        if mode != "cypherpunk" {
+            return Err("custom_requires_cypherpunk".into());
+        }
+        if raw.len() > CUSTOM_LIMIT {
+            return Err("custom_settings_too_large".into());
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw).map_err(|_| "invalid_custom_settings")?;
+        if !parsed.is_object() {
+            return Err("invalid_custom_settings".into());
+        }
+        let mut child = Command::new(HELPER)
+            .args(["security-level", "select", mode, "--custom-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "helper_unavailable")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(raw.as_bytes());
+        }
+        let output = child.wait_with_output().map_err(|_| "helper_unavailable")?;
+        return checked_json(&output.stdout);
+    }
+    call(&["security-level", "select", mode])
 }
 
 #[derive(Default)]
@@ -321,5 +361,29 @@ mod tests {
         assert!(checked_json(br#"{"schema":2}"#).is_err());
         assert!(checked_json(b"not json").is_err());
         assert!(checked_json(&vec![b' '; RESPONSE_LIMIT + 1]).is_err());
+    }
+
+    #[test]
+    fn security_mode_only_accepts_three_canonical_modes() {
+        for good in ["basic", "advanced", "cypherpunk"] {
+            assert!(security_mode(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "", "standard", "safer", "safest", "BASIC", "--select", "../x",
+        ] {
+            assert!(security_mode(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            security_level_select("basic", Some("{}")).unwrap_err(),
+            "custom_requires_cypherpunk"
+        );
+        assert_eq!(
+            security_level_select("cypherpunk", Some("not-json")).unwrap_err(),
+            "invalid_custom_settings"
+        );
+        assert_eq!(
+            security_level_select("cypherpunk", Some("[1,2]")).unwrap_err(),
+            "invalid_custom_settings"
+        );
     }
 }

@@ -1,15 +1,20 @@
-"""Tor-Browser-style 3-tier security level detection and hardwareless `vault-vm` key protection.
+"""Three-tier security mode detection, hardwareless `vault-vm`, and Cypherpunk custom policy.
 
-Provides a seamless, user-friendly setup experience across three clear security tiers:
-1. `standard` — Hardwareless Vault-VM / Isolated Software Vault (zero dongle required;
-   scrypt + AES-256-GCM encrypted vault, short-lived undumpable `session_signer` or Qubes
-   `qrexec` / KVM `AF_UNIX` signing VM boundary; protects long-term identities against
-   VPN process/VM compromise without hardware PIN retry lockout).
-2. `safer` — Hardware-Bound Sessions (auto-detects connected Nitrokey / FIDO2 hmac-secret
-   key; physical PIN + touch required for every session and shared-credit withdrawal).
-3. `safest` — Split Vault-VM + Hardware Token + Strict Hardening (requires hardware key
-   plus VM isolation: Qubes `qrexec` or KVM `AF_UNIX` signing VM, strict NTS, constant-rate
-   wire-clock opt-in, and ephemeral browser isolation).
+Provides a seamless, user-friendly setup experience across three clear protection modes:
+1. `basic` — Basic mode (Hardwareless Vault-VM; zero dongle required; scrypt + AES-256-GCM
+   encrypted vault, short-lived undumpable `session_signer` or Qubes `qrexec` / KVM `AF_UNIX`
+   signing boundary; protects long-term identities against VPN process/VM compromise without
+   hardware PIN retry lockout).
+2. `advanced` — Advanced mode (Hardware-Bound Sessions; auto-detects connected Nitrokey /
+   FIDO2 hmac-secret key; physical PIN + touch required for every session and shared-credit
+   withdrawal, two-hop pinned PQ tunnel, multi-upstream PQ DoT, and cover-rate defense).
+3. `cypherpunk` — Cypherpunk mode (Split Vault-VM + Hardware Token + Utmost Hardening;
+   requires hardware key + VM isolation and supports bounded custom variations restricted to
+   utmost-protection choices. Any setting that would drop below Advanced mode fails closed,
+   and relaxing any Cypherpunk maximum emits an explicit warning).
+
+Legacy aliases (`standard` -> `basic`, `safer` -> `advanced`, `safest` -> `cypherpunk`) are
+accepted for backward compatibility.
 """
 
 from __future__ import annotations
@@ -37,9 +42,226 @@ VAULT_VM_SCRYPT_R = 8
 VAULT_VM_SCRYPT_P = 1
 MIN_PASSPHRASE_LEN = 12
 
+TIER_ALIASES: dict[str, str] = {
+    "basic": "basic",
+    "advanced": "advanced",
+    "cypherpunk": "cypherpunk",
+    # Backward-compatible aliases from the initial Tor-Browser naming:
+    "standard": "basic",
+    "safer": "advanced",
+    "safest": "cypherpunk",
+}
+
+CYPHERPUNK_JITTER_MIN_US = 50
+CYPHERPUNK_JITTER_MAX_US = 150
+CYPHERPUNK_JITTER_DEFAULT_US = 75
+CYPHERPUNK_JITTER_WARN_BELOW_US = 65
+
+# Bounded custom knobs permitted exclusively in Cypherpunk mode.
+# Every option enforces an Advanced-mode minimum floor; values below Advanced fail closed.
+CYPHERPUNK_CUSTOM_SCHEMA: dict[str, dict] = {
+    "signer_isolation": {
+        "label": "Key & Signer Isolation",
+        "default": "hardware_vm",
+        "options": {
+            "hardware_vm": {
+                "label": "Hardware token inside isolated signing VM (qrexec / KVM)",
+                "level": "cypherpunk",
+                "warning": None,
+            },
+            "hardware_local": {
+                "label": "Hardware token on local host signer (Advanced floor)",
+                "level": "advanced",
+                "warning": (
+                    "Signer isolation relaxed to local host hardware signer: removes the VM boundary "
+                    "between the VPN host and hardware token (matches Advanced mode)."
+                ),
+            },
+        },
+    },
+    "cover_defense": {
+        "label": "Traffic-Analysis & Timing Defense",
+        "default": "wire_clock_strict",
+        "options": {
+            "wire_clock_strict": {
+                "label": "Kernel SO_TXTIME Wire-Clock + CSPRNG SlotJitter (TCP downgrade refused)",
+                "level": "cypherpunk",
+                "warning": None,
+            },
+            "daita_constant_rate": {
+                "label": "DAITA constant-rate cover padding (Advanced floor)",
+                "level": "advanced",
+                "warning": (
+                    "Traffic-analysis defense relaxed from kernel SO_TXTIME Wire-Clock to DAITA "
+                    "constant-rate padding (matches Advanced mode)."
+                ),
+            },
+        },
+    },
+    "hop_topology": {
+        "label": "Multi-Hop Path Topology",
+        "default": "multi_hop_bridge",
+        "options": {
+            "multi_hop_bridge": {
+                "label": "3-hop client -> bridge -> relay -> exit",
+                "level": "cypherpunk",
+                "warning": None,
+            },
+            "two_hop_pinned": {
+                "label": "2-hop pinned relay -> exit (Advanced floor)",
+                "level": "advanced",
+                "warning": (
+                    "Path topology relaxed from 3-hop bridge chain to 2-hop pinned relay -> exit "
+                    "(matches Advanced mode)."
+                ),
+            },
+        },
+    },
+    "dns_time": {
+        "label": "DNS & Authenticated Time",
+        "default": "multi_dot_pq_strict_nts",
+        "options": {
+            "multi_dot_pq_strict_nts": {
+                "label": "Multi-upstream PQ DoT (X25519MLKEM768) + pinned strict RFC 8915 NTS",
+                "level": "cypherpunk",
+                "warning": None,
+            },
+            "multi_dot_pq": {
+                "label": "Multi-upstream PQ DoT without strict NTS server pin (Advanced floor)",
+                "level": "advanced",
+                "warning": (
+                    "Authenticated time pinning relaxed from strict RFC 8915 NTS pinning while "
+                    "retaining multi-upstream PQ DoT (matches Advanced mode)."
+                ),
+            },
+        },
+    },
+    "app_containment": {
+        "label": "Application & Browser Containment",
+        "default": "ephemeral_browser_wipe",
+        "options": {
+            "ephemeral_browser_wipe": {
+                "label": "Isolated namespace + overwrite-on-exit ephemeral browser profile",
+                "level": "cypherpunk",
+                "warning": None,
+            },
+            "isolated_netns": {
+                "label": "Isolated network namespace without ephemeral browser wipe (Advanced floor)",
+                "level": "advanced",
+                "warning": (
+                    "Application containment relaxed: disables overwrite-on-exit ephemeral browser "
+                    "profiles while preserving network namespace isolation (matches Advanced mode)."
+                ),
+            },
+        },
+    },
+}
+
+
+def default_cypherpunk_custom() -> dict:
+    """Return the maximum-protection default custom configuration for Cypherpunk mode."""
+    out = {k: spec["default"] for k, spec in CYPHERPUNK_CUSTOM_SCHEMA.items()}
+    out["wire_clock_jitter_us"] = CYPHERPUNK_JITTER_DEFAULT_US
+    return out
+
 
 class VaultVmError(ValueError):
-    """Raised when a vault-vm operation or tier requirement fails closed."""
+    """Raised when a vault-vm operation, tier requirement, or Cypherpunk floor check fails closed."""
+
+
+def normalize_tier_id(tier_id: str) -> str:
+    """Normalize a security mode identifier (accepting legacy standard/safer/safest aliases)."""
+    key = str(tier_id).strip().lower()
+    if key not in TIER_ALIASES:
+        raise VaultVmError(f"unknown security mode {tier_id!r}; choose basic, advanced, or cypherpunk")
+    return TIER_ALIASES[key]
+
+
+def validate_cypherpunk_custom(custom: dict | None) -> dict:
+    """Validate Cypherpunk custom settings against strict utmost-protection bounds.
+
+    Enforces two invariants:
+    1. Every individual setting must stay at or above the Advanced mode floor; any attempt to
+       disable hardware-bound signing, PQ DNS, multi-hop, cover defense, or namespace isolation
+       fails closed with `VaultVmError`.
+    2. As a whole, Cypherpunk mode cannot weaken down to (or below) Advanced mode: at least one
+       Cypherpunk-exclusive hardening layer above Advanced must remain active.
+    3. Every allowed relaxation away from Cypherpunk maximum emits an explicit warning.
+    """
+    defaults = default_cypherpunk_custom()
+    if custom is None:
+        return {
+            "settings": defaults,
+            "utmost_layers_active": len(CYPHERPUNK_CUSTOM_SCHEMA),
+            "utmost_layers_total": len(CYPHERPUNK_CUSTOM_SCHEMA),
+            "weakened_from_max": False,
+            "at_or_above_advanced_floor": True,
+            "warnings": [],
+        }
+    if not isinstance(custom, dict):
+        raise VaultVmError("Cypherpunk custom settings must be a JSON object")
+
+    allowed_keys = set(CYPHERPUNK_CUSTOM_SCHEMA.keys()) | {"wire_clock_jitter_us"}
+    unknown = sorted(set(custom.keys()) - allowed_keys)
+    if unknown:
+        raise VaultVmError(f"unsupported Cypherpunk custom setting(s): {', '.join(unknown)}")
+
+    resolved: dict = {}
+    warnings: list[str] = []
+    utmost_active = 0
+
+    for key, spec in CYPHERPUNK_CUSTOM_SCHEMA.items():
+        val = custom.get(key, spec["default"])
+        if not isinstance(val, str) or val not in spec["options"]:
+            allowed = ", ".join(spec["options"].keys())
+            raise VaultVmError(
+                f"Cypherpunk setting {key!r}={val!r} is disallowed (would weaken below Advanced mode or is invalid); "
+                f"allowed utmost-protection values: {allowed}"
+            )
+        opt = spec["options"][val]
+        resolved[key] = val
+        if opt["level"] == "cypherpunk":
+            utmost_active += 1
+        elif opt["warning"]:
+            warnings.append(opt["warning"])
+
+    raw_jitter = custom.get("wire_clock_jitter_us", CYPHERPUNK_JITTER_DEFAULT_US)
+    if isinstance(raw_jitter, bool) or not isinstance(raw_jitter, int):
+        raise VaultVmError("wire_clock_jitter_us must be an integer in microseconds (50..150)")
+    if raw_jitter < CYPHERPUNK_JITTER_MIN_US or raw_jitter > CYPHERPUNK_JITTER_MAX_US:
+        raise VaultVmError(
+            f"wire_clock_jitter_us={raw_jitter} is outside utmost-protection bounds "
+            f"[{CYPHERPUNK_JITTER_MIN_US}, {CYPHERPUNK_JITTER_MAX_US}] us; refusing to weaken timing defense"
+        )
+    resolved["wire_clock_jitter_us"] = raw_jitter
+    if resolved["cover_defense"] == "wire_clock_strict" and raw_jitter < CYPHERPUNK_JITTER_WARN_BELOW_US:
+        warnings.append(
+            f"Wire-clock SlotJitter tightened to +/-{raw_jitter} us (default +/-{CYPHERPUNK_JITTER_DEFAULT_US} us): "
+            "reduces margin above Linux fq softirq CPU-contention timing noise."
+        )
+
+    if utmost_active < 1:
+        raise VaultVmError(
+            "Cypherpunk custom settings cannot relax every hardening layer down to Advanced mode as a whole; "
+            "keep at least one Cypherpunk utmost-protection layer enabled or select Advanced mode instead."
+        )
+
+    weakened = len(warnings) > 0
+    if weakened:
+        warnings.insert(
+            0,
+            f"Warning: Cypherpunk mode is running with custom relaxations ({utmost_active}/{len(CYPHERPUNK_CUSTOM_SCHEMA)} "
+            "utmost layers active). Overall protection remains above Advanced mode, but is below Cypherpunk maximum.",
+        )
+
+    return {
+        "settings": resolved,
+        "utmost_layers_active": utmost_active,
+        "utmost_layers_total": len(CYPHERPUNK_CUSTOM_SCHEMA),
+        "weakened_from_max": weakened,
+        "at_or_above_advanced_floor": True,
+        "warnings": warnings,
+    }
 
 
 @dataclass(frozen=True)
@@ -97,45 +319,58 @@ def detect_security_environment() -> SecurityEnvironment:
 
 
 def evaluate_tiers(env: SecurityEnvironment) -> dict:
-    """Evaluate all three security tiers against `env` and choose the strongest seamless recommendation."""
-    standard = {
-        "id": "standard",
-        "name": "Standard (Hardwareless Vault-VM)",
+    """Evaluate Basic, Advanced, and Cypherpunk modes against `env` and pick the strongest recommendation."""
+    basic = {
+        "id": "basic",
+        "legacy_alias": "standard",
+        "name": "Basic mode (Hardwareless Vault-VM)",
         "available": True,
         "requires_hardware": False,
+        "customizable": False,
         "protection_mode": "vault-vm",
         "transport": "qrexec" if env.qubes_available else "local-isolated",
         "summary": "No hardware token required. Long-term keys stay sealed in an isolated vault and never enter VPN daemons.",
         "boundary": "Protects against VPN process/VM compromise; no hardware-enforced PIN retry lockout against offline disk seizure.",
         "missing": [],
     }
-    safer_missing = [] if env.has_hardware_key else ["Connect a supported Nitrokey 3 or FIDO2 hmac-secret key"]
-    safer = {
-        "id": "safer",
-        "name": "Safer (Hardware-Bound Sessions)",
+    adv_missing = [] if env.has_hardware_key else ["Connect a supported Nitrokey 3 or FIDO2 hmac-secret key"]
+    advanced = {
+        "id": "advanced",
+        "legacy_alias": "safer",
+        "name": "Advanced mode (Hardware-Bound Sessions)",
         "available": env.has_hardware_key,
         "requires_hardware": True,
+        "customizable": False,
         "protection_mode": "nitrokey",
         "transport": "local-signer",
         "summary": "Physical Nitrokey/FIDO2 PIN + touch required for every session and shared credit withdrawal.",
         "boundary": "Defeats offline disk theft and silent background signing; local CTAP PIN channel uses P-256 per CTAP 2.3.",
-        "missing": safer_missing,
+        "missing": adv_missing,
     }
-    safest_missing = list(safer_missing)
+    cp_missing = list(adv_missing)
     if not env.has_vm_isolation:
-        safest_missing.append("Requires Qubes OS qrexec, KVM (/dev/kvm), or CPVPN_SIGNING_VM isolation")
-    safest = {
-        "id": "safest",
-        "name": "Safest (Split Vault-VM + Hardware Token + Strict Hardening)",
+        cp_missing.append("Requires Qubes OS qrexec, KVM (/dev/kvm), or CPVPN_SIGNING_VM isolation")
+    cypherpunk = {
+        "id": "cypherpunk",
+        "legacy_alias": "safest",
+        "name": "Cypherpunk mode (Split Vault-VM + Hardware Token + Utmost Hardening)",
         "available": env.has_hardware_key and env.has_vm_isolation,
         "requires_hardware": True,
+        "customizable": True,
         "protection_mode": "nitrokey",
         "transport": "qrexec" if env.qubes_available else ("unix-vm" if env.has_vm_isolation else "unavailable"),
-        "summary": "Hardware key attached only to an offline signing VM, plus strict NTS, constant-rate wire clock, and ephemeral browser profiles.",
+        "summary": (
+            "Hardware key attached only to an isolated signing VM, plus strict NTS, kernel wire-clock with "
+            "SlotJitter, 3-hop bridge chain, and ephemeral browser profiles. Supports custom utmost-protection "
+            "variations with an enforced Advanced-mode floor and warnings."
+        ),
         "boundary": "Defeats VPN-VM root compromise, offline disk theft, and silent signing; hypervisor/dom0 remains in trust boundary.",
-        "missing": safest_missing,
+        "missing": cp_missing,
+        "custom_defaults": default_cypherpunk_custom(),
+        "custom_schema": CYPHERPUNK_CUSTOM_SCHEMA,
+        "jitter_bounds_us": [CYPHERPUNK_JITTER_MIN_US, CYPHERPUNK_JITTER_MAX_US],
     }
-    recommended = "safest" if safest["available"] else ("safer" if safer["available"] else "standard")
+    recommended = "cypherpunk" if cypherpunk["available"] else ("advanced" if advanced["available"] else "basic")
     return {
         "recommended": recommended,
         "detected": {
@@ -146,19 +381,34 @@ def evaluate_tiers(env: SecurityEnvironment) -> dict:
             "kvm_available": env.kvm_available,
             "signing_vm_configured": env.signing_vm_configured,
         },
-        "tiers": [standard, safer, safest],
+        "tiers": [basic, advanced, cypherpunk],
     }
 
 
-def select_tier(tier_id: str, env: SecurityEnvironment | None = None) -> dict:
-    """Validate that `tier_id` (`standard`, `safer`, `safest`) is supported on this host; fail closed otherwise."""
+def select_tier(
+    tier_id: str,
+    env: SecurityEnvironment | None = None,
+    *,
+    custom: dict | None = None,
+) -> dict:
+    """Validate that `tier_id` (`basic`, `advanced`, `cypherpunk` or legacy alias) is supported; fail closed otherwise."""
+    canonical = normalize_tier_id(tier_id)
     report = evaluate_tiers(env or detect_security_environment())
     by_id = {t["id"]: t for t in report["tiers"]}
-    if tier_id not in by_id:
-        raise VaultVmError(f"unknown security tier {tier_id!r}; choose standard, safer, or safest")
-    chosen = by_id[tier_id]
+    chosen = dict(by_id[canonical])
     if not chosen["available"]:
-        raise VaultVmError(f"security tier {tier_id!r} unavailable: {'; '.join(chosen['missing'])}")
+        raise VaultVmError(f"security mode {canonical!r} unavailable: {'; '.join(chosen['missing'])}")
+    if custom is not None and canonical != "cypherpunk":
+        raise VaultVmError("custom utmost-protection settings are only supported in Cypherpunk mode")
+    if canonical == "cypherpunk":
+        evaluation = validate_cypherpunk_custom(custom)
+        chosen["custom"] = evaluation["settings"]
+        chosen["custom_evaluation"] = evaluation
+        chosen["warnings"] = evaluation["warnings"]
+    else:
+        chosen["custom"] = None
+        chosen["custom_evaluation"] = None
+        chosen["warnings"] = []
     return chosen
 
 

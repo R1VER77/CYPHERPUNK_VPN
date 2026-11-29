@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "verified_at_utc": "2026-11-29T03:02:23Z",
+  "isolated_namespace_uid": 0,
+  "vault_vm_mode": "basic",
+  "raw_identity_keys_remaining": 0,
+  "lanes_certified": [
+    "outer",
+    "middle",
+    "inner"
+  ],
+  "initial_session_mldsa65_verified": true,
+  "rotated_session_mldsa65_verified": true,
+  "rotation_distinct": true,
+  "wrong_passphrase_rejected": true,
+  "cypherpunk_max_layers": 5,
+  "cypherpunk_relaxed_warning_count": 3,
+  "cypherpunk_floor_rejections": 5,
+  "cypherpunk_floor_cases_tested": 5,
+  "passed": true
+}

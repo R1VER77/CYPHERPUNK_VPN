@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import type { ActionPlan, ActionRequest, Assist, AutoconnectPolicy, FixResult, BuildStatus, MultihopPresets, Operation, OperatorState, ProviderSearchPage, SetupBranch, SetupSnapshot, Status, StreamingEligibility } from './types'
+import type { ActionPlan, ActionRequest, Assist, AutoconnectPolicy, CypherpunkCustomSettings, FixResult, BuildStatus, MultihopPresets, Operation, OperatorState, ProviderSearchPage, SecurityLevelState, SecurityModeId, SetupBranch, SetupSnapshot, Status, StreamingEligibility } from './types'
 
 const MAX_RESPONSE = 256 * 1024
 
@@ -80,5 +80,11 @@ export const operator = {
   signin: (server: string) => helper<{ schema: 1; server: string; profile: string; ready: boolean; why: string }>('operator_signin', { server }),
   agreementState: (version: string) => helper<{ schema: 1; accepted: boolean }>('operator_agreement', { command: 'state', version }),
   acceptAgreement: (version: string) => helper<{ schema: 1; accepted: boolean }>('operator_agreement', { command: 'accept', version }),
+  securityLevelState: () => helper<SecurityLevelState>('operator_security_level_state'),
+  selectSecurityLevel: (mode: SecurityModeId, custom: CypherpunkCustomSettings | null = null) =>
+    helper<SecurityLevelState>('operator_security_level_select', {
+      mode,
+      custom: mode === 'cypherpunk' && custom ? JSON.stringify(custom) : null,
+    }),
   quit: () => invoke<void>('quit_app'),
 }

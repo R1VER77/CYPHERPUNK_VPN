@@ -539,19 +539,24 @@ class TestPhase1And3Hardening(unittest.TestCase):
         import session_signer
         import vault_vm
 
-        # 1. No hardware key detected -> only Standard (hardwareless vault-vm) is available & recommended.
+        # 1. No hardware key detected -> only Basic mode (hardwareless vault-vm) is available & recommended.
         env_no_hw = vault_vm.SecurityEnvironment(
             hardware_keys=(), tpm2_usable=False, qubes_available=False, kvm_available=False, signing_vm_configured=False
         )
         rep = vault_vm.evaluate_tiers(env_no_hw)
-        self.assertEqual(rep["recommended"], "standard")
-        self.assertEqual(vault_vm.select_tier("standard", env_no_hw)["protection_mode"], "vault-vm")
+        self.assertEqual(rep["recommended"], "basic")
+        self.assertEqual([t["id"] for t in rep["tiers"]], ["basic", "advanced", "cypherpunk"])
+        self.assertEqual(vault_vm.select_tier("basic", env_no_hw)["protection_mode"], "vault-vm")
+        # Legacy aliases remain supported.
+        self.assertEqual(vault_vm.select_tier("standard", env_no_hw)["id"], "basic")
         with self.assertRaisesRegex(vault_vm.VaultVmError, "unavailable"):
-            vault_vm.select_tier("safer", env_no_hw)
+            vault_vm.select_tier("advanced", env_no_hw)
         with self.assertRaisesRegex(vault_vm.VaultVmError, "unavailable"):
-            vault_vm.select_tier("safest", env_no_hw)
+            vault_vm.select_tier("cypherpunk", env_no_hw)
+        with self.assertRaisesRegex(vault_vm.VaultVmError, "only supported in Cypherpunk"):
+            vault_vm.select_tier("basic", env_no_hw, custom={"hop_topology": "two_hop_pinned"})
 
-        # 2. Hardware key + Qubes/KVM isolation -> all 3 tiers unlocked, Safest recommended.
+        # 2. Hardware key + Qubes/KVM isolation -> all 3 modes unlocked, Cypherpunk mode recommended.
         env_full = vault_vm.SecurityEnvironment(
             hardware_keys=("Nitrokey 3",),
             tpm2_usable=True,
@@ -560,9 +565,49 @@ class TestPhase1And3Hardening(unittest.TestCase):
             signing_vm_configured=False,
         )
         rep_full = vault_vm.evaluate_tiers(env_full)
-        self.assertEqual(rep_full["recommended"], "safest")
-        self.assertEqual(vault_vm.select_tier("safer", env_full)["protection_mode"], "nitrokey")
-        self.assertEqual(vault_vm.select_tier("safest", env_full)["transport"], "qrexec")
+        self.assertEqual(rep_full["recommended"], "cypherpunk")
+        self.assertEqual(vault_vm.select_tier("advanced", env_full)["protection_mode"], "nitrokey")
+        cp_default = vault_vm.select_tier("cypherpunk", env_full)
+        self.assertEqual(cp_default["transport"], "qrexec")
+        self.assertEqual(cp_default["warnings"], [])
+        self.assertEqual(cp_default["custom_evaluation"]["utmost_layers_active"], 5)
+
+        # 2b. Cypherpunk custom policy: bounded utmost-protection relaxations emit warnings,
+        # while weakening any knob below Advanced or weakening all 5 layers fails closed.
+        cp_custom = vault_vm.select_tier(
+            "cypherpunk",
+            env_full,
+            custom={"hop_topology": "two_hop_pinned", "wire_clock_jitter_us": 60},
+        )
+        self.assertTrue(cp_custom["custom_evaluation"]["weakened_from_max"])
+        self.assertEqual(cp_custom["custom_evaluation"]["utmost_layers_active"], 4)
+        self.assertGreaterEqual(len(cp_custom["warnings"]), 3)
+        self.assertTrue(any("Warning: Cypherpunk mode" in w for w in cp_custom["warnings"]))
+        self.assertTrue(any("2-hop" in w for w in cp_custom["warnings"]))
+        self.assertTrue(any("SlotJitter" in w for w in cp_custom["warnings"]))
+
+        # Disallowed values below Advanced fail closed:
+        for bad_custom in [
+            {"signer_isolation": "vault_vm"},
+            {"cover_defense": "off"},
+            {"hop_topology": "single_hop"},
+            {"dns_time": "plain"},
+            {"app_containment": "none"},
+            {"wire_clock_jitter_us": 0},
+            {"wire_clock_jitter_us": 49},
+            {"wire_clock_jitter_us": 151},
+            {"unknown_knob": "x"},
+            # Relaxing ALL 5 layers down to Advanced mode as a whole is rejected:
+            {
+                "signer_isolation": "hardware_local",
+                "cover_defense": "daita_constant_rate",
+                "hop_topology": "two_hop_pinned",
+                "dns_time": "multi_dot_pq",
+                "app_containment": "isolated_netns",
+            },
+        ]:
+            with self.assertRaises(vault_vm.VaultVmError, msg=f"expected rejection for {bad_custom}"):
+                vault_vm.select_tier("cypherpunk", env_full, custom=bad_custom)
 
         # 3. VaultVmStore enroll + authorize_session + verify_assertion + wrong-passphrase refusal.
         with tempfile.TemporaryDirectory() as td:

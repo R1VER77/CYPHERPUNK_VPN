@@ -207,6 +207,28 @@ async fn operator_agreement(command: String, version: String) -> Result<String, 
     .map_err(|_| "helper_unavailable")?
 }
 
+/// Detect connected hardware keys / VM isolation and read Basic, Advanced, and Cypherpunk mode status.
+#[tauri::command]
+async fn operator_security_level_state() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| operator::call(&["security-level", "state"]))
+        .await
+        .map_err(|_| "helper_unavailable")?
+}
+
+/// Persist Basic, Advanced, or Cypherpunk mode (with optional bounded Cypherpunk custom JSON).
+#[tauri::command]
+async fn operator_security_level_select(
+    mode: String,
+    custom: Option<String>,
+) -> Result<String, String> {
+    operator::security_mode(&mode)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        operator::security_level_select(&mode, custom.as_deref())
+    })
+    .await
+    .map_err(|_| "helper_unavailable")?
+}
+
 /// Why the last build failed: the helper's finding, explained by the local assistant.
 #[tauri::command]
 async fn operator_assist() -> Result<String, String> {
@@ -282,6 +304,8 @@ pub fn run() {
             operator_export,
             operator_signin,
             operator_agreement,
+            operator_security_level_state,
+            operator_security_level_select,
             operator_assist,
             operator_fix,
             quit_app

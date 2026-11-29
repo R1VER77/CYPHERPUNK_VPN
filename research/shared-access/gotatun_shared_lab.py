@@ -68,9 +68,9 @@ DNS_REPLY = (
 )
 
 
-def cmd(*args, check=True, input_text=None):
+def cmd(*args, check=True, input_text=None, timeout=15):
     """Run one command inside the isolated namespace fixture."""
-    return subprocess.run(args, check=check, input=input_text, text=True, capture_output=True, timeout=15)  # noqa: S603
+    return subprocess.run(args, check=check, input=input_text, text=True, capture_output=True, timeout=timeout)  # noqa: S603
 
 
 def ns_exec(namespace, *args, **kwargs):
@@ -726,7 +726,11 @@ def main():
             )
             (root / "client").mkdir(parents=True, exist_ok=True)
             lan1_before = int(ns_exec(ENTRY, "cat", "/sys/class/net/lan1/statistics/rx_packets").stdout.strip())
-            res = ns_exec(CLIENT, sys.executable, SCRIPT, "client-driver", str(client_spec))
+            res = ns_exec(CLIENT, sys.executable, SCRIPT, "client-driver", str(client_spec), check=False, timeout=60)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"client-driver failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+                )
             driver_out = json.loads(res.stdout)
 
             # Verify zero packets ever arrived on entry's direct fallback interface (lan1) after guard setup.

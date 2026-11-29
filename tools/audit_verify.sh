@@ -9,7 +9,7 @@ PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
 if [ ! -x "$PYTHON" ]; then
   PYTHON="$(command -v python3)"
 fi
-export PATH="$(dirname "$PYTHON"):$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export PATH="$(dirname "$PYTHON"):$HOME/.cargo/bin:$HOME/.local/bin:/usr/sbin:/sbin:$PATH"
 
 echo "=== 1. Rust formatting, lint (-D warnings), and locked offline tests ==="
 cargo fmt --check
@@ -23,13 +23,16 @@ cargo test --locked --offline --test cypherpunk_cli
 
 echo "=== 2. Python unit & integration suites ==="
 PYTHONPATH="$ROOT/tools" "$PYTHON" -m unittest \
-  tools/test_i2p.py \
-  tools/test_roadmap_scaffolds.py \
-  tools/test_shared_admission.py \
-  tools/test_shared_session.py \
-  tools/test_docs.py \
-  tools/test_controller_json.py \
-  tools/test_server_fees.py
+  test_i2p \
+  test_roadmap_scaffolds \
+  test_desktop_setup \
+  test_shared_admission \
+  test_shared_session \
+  test_docs \
+  test_names \
+  test_whitepaper_claims \
+  test_controller_json \
+  test_server_fees
 "$PYTHON" -m unittest discover -s research/shared-access -p 'test_*.py'
 
 echo "=== 3. Tamarin formal models & mutant falsification (when installed) ==="
@@ -43,9 +46,10 @@ else
   echo "SKIP: tamarin-prover not found on PATH"
 fi
 
-echo "=== 4. Live Linux namespace leak-direction labs (when unshare available) ==="
+echo "=== 4. Live Linux namespace proofs (when unshare available) ==="
 if command -v unshare >/dev/null 2>&1; then
   unshare --user --map-root-user --net -- "$PYTHON" tools/tor_lab.py
+  unshare --user --map-root-user --net -- "$PYTHON" tools/vault_vm_lab.py
   if [ -x "$ROOT/target/release/cypherpunk-vpn-wireguard" ]; then
     unshare --user --map-root-user --net --mount -- "$PYTHON" \
       research/shared-access/gotatun_shared_lab.py \

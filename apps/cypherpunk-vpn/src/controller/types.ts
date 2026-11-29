@@ -245,3 +245,68 @@ export interface Finding {
 export interface AssistReply { schema: 1; source: 'assistant' | 'rules'; why?: string; explanation: string; suggestion: Fix | null }
 export interface Assist { schema: 1; finding: Finding; reply: AssistReply }
 export interface FixResult { schema: 1; action: FixAction; server: string | null; ok: boolean; output: string[] }
+
+// Three-tier protection modes (Basic / Advanced / Cypherpunk) with bounded Cypherpunk customization.
+export type SecurityModeId = 'basic' | 'advanced' | 'cypherpunk'
+
+export interface CypherpunkCustomSettings {
+  signer_isolation: 'hardware_vm' | 'hardware_local'
+  cover_defense: 'wire_clock_strict' | 'daita_constant_rate'
+  hop_topology: 'multi_hop_bridge' | 'two_hop_pinned'
+  dns_time: 'multi_dot_pq_strict_nts' | 'multi_dot_pq'
+  app_containment: 'ephemeral_browser_wipe' | 'isolated_netns'
+  wire_clock_jitter_us: number
+}
+
+export interface CypherpunkOptionSpec {
+  label: string
+  level: 'cypherpunk' | 'advanced'
+  warning: string | null
+}
+
+export interface CypherpunkKnobSpec {
+  label: string
+  default: string
+  options: Record<string, CypherpunkOptionSpec>
+}
+
+export interface SecurityTier {
+  id: SecurityModeId
+  legacy_alias: string
+  name: string
+  available: boolean
+  requires_hardware: boolean
+  customizable: boolean
+  protection_mode: 'vault-vm' | 'nitrokey'
+  transport: string
+  summary: string
+  boundary: string
+  missing: string[]
+  custom_defaults?: CypherpunkCustomSettings
+  custom_schema?: Record<string, CypherpunkKnobSpec>
+  jitter_bounds_us?: [number, number]
+}
+
+export interface SavedSecurityMode {
+  mode: SecurityModeId
+  custom: CypherpunkCustomSettings | null
+  warnings: string[]
+  utmost_layers_active: number | null
+  utmost_layers_total: number | null
+  saved_at: string | null
+}
+
+export interface SecurityLevelState {
+  schema: 1
+  recommended: SecurityModeId
+  detected: {
+    hardware_keys_count: number
+    hardware_keys: string[]
+    tpm2_usable: boolean
+    qubes_available: boolean
+    kvm_available: boolean
+    signing_vm_configured: boolean
+  }
+  tiers: SecurityTier[]
+  saved: SavedSecurityMode | null
+}

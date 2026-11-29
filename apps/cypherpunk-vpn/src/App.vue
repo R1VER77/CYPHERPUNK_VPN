@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import AgreementGate from './components/AgreementGate.vue'
 import BrandMark from './components/BrandMark.vue'
 import MapPane from './components/MapPane.vue'
+import SecurityModeCard from './components/SecurityModeCard.vue'
 import SetupChecklist from './components/SetupChecklist.vue'
 import agreement from './controller/agreement.json'
 import { controller, operator } from './controller/real'
@@ -126,6 +127,8 @@ onUnmounted(() => window.clearInterval(timer))
           </label>
           <p class="hint">Unlocking uses your device or a trusted system dialog.</p>
         </div>
+
+        <SecurityModeCard />
 
         <SetupChecklist v-if="!protectedNow" :status="status" :fresh="fresh" />
 
