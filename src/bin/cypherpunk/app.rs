@@ -90,7 +90,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("hops", "show the enrolled route"),
     (
         "security-level",
-        "detect hardware keys and choose Standard, Safer, or Safest",
+        "detect hardware keys and choose Basic, Advanced, or Cypherpunk",
     ),
     ("setup", "set up or enroll this device"),
     ("doctor", "check this device"),

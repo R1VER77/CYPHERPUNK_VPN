@@ -211,6 +211,22 @@ fn help_pages_are_built_in_and_unknown_topics_fail() {
     assert!(sl_help.contains("Basic mode"));
     assert!(sl_help.contains("Advanced mode"));
     assert!(sl_help.contains("Cypherpunk mode"));
+    // The topic page above renders from markdown, so it passed while the clap help, the
+    // interactive palette and the overview page still said Standard/Safer/Safest. Check
+    // the surfaces a user actually reads, and that the old names are gone from them.
+    for page in [
+        text(&s.cpvpn(&["--help"])),
+        text(&s.cpvpn(&["help", "overview"])),
+    ] {
+        assert!(
+            page.contains("Basic") && page.contains("Advanced") && page.contains("Cypherpunk"),
+            "a help surface still omits the current mode names"
+        );
+        assert!(
+            !page.contains("Safest") && !page.contains("Safer"),
+            "a help surface still shows the pre-rename mode names"
+        );
+    }
     assert_eq!(s.cpvpn(&["help", "nope"]).status.code(), Some(2));
     assert_eq!(s.log("ctl.log"), "", "help never runs the controller");
 }

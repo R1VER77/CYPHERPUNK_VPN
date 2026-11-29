@@ -1298,6 +1298,51 @@ def supervisor_locks(state):
         yield rt
 
 
+TIER_PROTECTION_MODE = {"basic": "vault-vm", "advanced": "nitrokey", "cypherpunk": "nitrokey"}
+
+
+def apply_security_mode(profile, prefs, state):
+    """Enforce the saved security mode at connect time, or refuse to connect.
+
+    A mode written into `preferences.json` is a claim about how this device runs; this is
+    what makes it one. The signer binding is checked against `protection.json`, the
+    layers the operator signs are checked against the enrolled profile, the Cypherpunk
+    custom policy is re-validated (never falling back to the defaults it was written to
+    override), and the layers that are local are put into the environment the daemons
+    inherit. Returns None when no mode has been selected, which is every device enrolled
+    before the modes existed.
+    """
+    import vault_vm
+
+    tier_id = prefs.get("security_level")
+    if not tier_id:
+        return None
+    canonical = vault_vm.normalize_tier_id(tier_id)
+    want = TIER_PROTECTION_MODE[canonical]
+    have = (read_json_private(state / "protection.json", {}) or {}).get("mode")
+    if have != want:
+        raise RuntimeError(
+            "security mode %s needs %s key protection but this device is set up with %s; enroll that "
+            "protection or choose another mode (cypherpunk security-level --select)" % (canonical, want, have or "none")
+        )
+    plan = {"security_level": canonical, "env": [], "recorded_only": {}, "warnings": []}
+    if canonical != "cypherpunk":
+        return plan
+    evaluation = vault_vm.validate_cypherpunk_custom(prefs.get("cypherpunk_custom"))
+    settings = evaluation["settings"]
+    vault_vm.verify_profile(settings, profile)
+    applied = vault_vm.applied_settings(settings)
+    os.environ.update(applied["env"])
+    plan.update(
+        env=sorted(applied["env"]),
+        recorded_only=applied["recorded_only"],
+        ephemeral_browser=applied["ephemeral_browser"],
+        dns_fail_closed=applied["dns_fail_closed"],
+        warnings=evaluation["warnings"],
+    )
+    return plan
+
+
 def supervise(state, bin_dir, lab=False, whole=None):
     """The supervisor: build the network, start and restart the data plane, enforce the budget, write status."""
     root_guard(lab)
@@ -1328,6 +1373,12 @@ def _supervise(state, bin_dir, lab, whole, rt):
     front_uid, front_gid = front_identity(lab) if profile.get("front") else (None, None)
     save(rt / "controller.json", dict(pid=os.getpid(), identity=identity_of(os.getpid())))
     early = read_json_private(state / "preferences.json", {}) if profile["role"] == "client" else {}
+    if profile["role"] == "client":
+        # Refuses the connection when the saved mode does not match this device, and puts
+        # the locally applied layers into the environment the data plane inherits.
+        mode_plan = apply_security_mode(profile, early, state)
+        if mode_plan:
+            save(rt / "security-mode.json", mode_plan)
     if whole and not lab:
         import guard_policy
 
@@ -2655,6 +2706,11 @@ def build_parser():
         metavar="JSON",
         help="JSON object of bounded utmost-protection custom overrides (Cypherpunk mode only; refuses weakening below Advanced mode)",
     )
+    sl.add_argument(
+        "--accept-warnings",
+        action="store_true",
+        help="acknowledge every warning a relaxed Cypherpunk configuration raises (required to save one)",
+    )
     s.add_parser("rotate", help="rotate the short-lived session certificates now")
     s.add_parser("guard", help="(re)apply the boot-time kill switch (used by cypherpunk-vpn-guard.service)")
     pref = s.add_parser("preferences", help="change saved connection preferences")
@@ -3252,10 +3308,26 @@ def dispatch(a):
         report = vault_vm.evaluate_tiers(env)
         selected = None
         custom_cfg = json.loads(a.custom) if getattr(a, "custom", None) else None
+        if custom_cfg is not None and not isinstance(custom_cfg, dict):
+            # `--custom null` used to parse to None and exit 0 having changed nothing.
+            raise ValueError("--custom must be a JSON object of settings")
         if a.select:
             root_guard(a.lab)
             selected = vault_vm.select_tier(a.select, env, custom=custom_cfg)
             state = a.state.resolve()
+            # Relaxations are announced on every path, not only in the desktop app: the
+            # GUI's acknowledgement checkbox has no effect on this one.
+            warnings = selected.get("warnings") or []
+            if warnings and not a.accept_warnings:
+                raise ValueError(
+                    "this configuration weakens Cypherpunk mode:\n  "
+                    + "\n  ".join(warnings)
+                    + "\nre-run with --accept-warnings to save it"
+                )
+            # The hop count is signed by the operator, so a mode that needs a longer
+            # chain is refused here rather than at the next connect.
+            if selected["custom"] is not None and (state / "profile.json").exists():
+                vault_vm.verify_profile(selected["custom"], load_profile(state))
             prefs = read_json_private(state / "preferences.json", {})
             prefs["security_level"] = selected["id"]
             prefs["protection_mode"] = selected["protection_mode"]
@@ -3275,6 +3347,9 @@ def dispatch(a):
             lines.append("  %-10s [%s] %s" % (tier["id"], tag, tier["name"]))
         if selected is not None:
             lines.append("Saved security mode: %s" % selected["id"])
+            evaluation = selected.get("custom_evaluation") or {}
+            for key, how in (evaluation.get("enforcement") or {}).items():
+                lines.append("  %-18s %s: %s" % (key, selected["custom"][key], vault_vm.ENFORCEMENT_NOTES[how]))
             for warn in selected.get("warnings") or []:
                 lines.append("  WARNING: %s" % warn)
         emit(a, "\n".join(lines), **report, selected=selected)

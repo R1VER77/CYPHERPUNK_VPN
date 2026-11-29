@@ -85,7 +85,7 @@ enum Cmd {
     /// Recheck resumable setup or review a confirmed hardware repair.
     #[command(disable_help_flag = true)]
     Setup(Rest),
-    /// Detect hardware keys and select Standard, Safer, or Safest protection.
+    /// Detect hardware keys and select Basic, Advanced, or Cypherpunk protection.
     #[command(disable_help_flag = true)]
     SecurityLevel(Rest),
     /// Start the VPN service (or --foreground).

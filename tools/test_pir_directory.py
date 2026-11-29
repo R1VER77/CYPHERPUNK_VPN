@@ -99,11 +99,37 @@ class PrivacyStructureTests(unittest.TestCase):
         self.assertGreater(ones, 10)
         self.assertLess(ones, 54)
 
-    def test_xor_masks_each_uniform(self):
+    def test_xor_of_the_two_masks_is_exactly_the_requested_index(self):
+        """The construction's defining property, which holds on every draw."""
         for index in (0, 9, 19):
             m, v = pir.xor_pir_query(index, 20)
-            self.assertIn(m.count(1), range(4, 17))  # roughly balanced
-            self.assertIn(v.count(1), range(4, 17))
+            self.assertEqual(len(m), 20)
+            self.assertEqual(len(v), 20)
+            self.assertEqual([a ^ b for a, b in zip(m, v, strict=True)], [int(j == index) for j in range(20)])
+
+    def test_xor_masks_each_uniform(self):
+        """Each mask alone must look like a coin flip per bit.
+
+        Checked over many draws rather than within one: a single 20-bit mask has
+        popcount Binomial(20, 1/2), so demanding 4..16 of one mask fails for about
+        1 draw in 390 by chance, which made this test flake in CI (aarch64, run
+        46253492341). Pooling 200 draws per index keeps the same property with a
+        failure probability below 1e-12, and still catches a mask that is constant,
+        biased, or echoes the index.
+        """
+        draws, n = 200, 20
+        for index in (0, 9, 19):
+            ones = {"m": 0, "v": 0}
+            for _ in range(draws):
+                m, v = pir.xor_pir_query(index, n)
+                ones["m"] += m.count(1)
+                ones["v"] += v.count(1)
+            for which, total in ones.items():
+                share = total / (draws * n)
+                self.assertTrue(
+                    0.44 < share < 0.56,
+                    f"{which} mask for index {index} set {share:.3f} of its bits, expected about half",
+                )
 
 
 class BenchmarkTests(unittest.TestCase):

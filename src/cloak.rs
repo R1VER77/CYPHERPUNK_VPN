@@ -1390,16 +1390,39 @@ impl WireClock {
     /// Masks ~4-20 us Linux `fq` softirq/hrtimer CPU-contention jitter when a browser shares
     /// client CPU cores, with 0.00 ms added mean latency, zero drift, and strict monotonicity
     /// (since `jitter <= step / 3` guarantees `slot[k] - slot[k-1] >= step / 3`).
-    /// Override via `CPVPN_WIRE_CLOCK_JITTER_US` (`0` disables for deterministic clock tests).
+    ///
+    /// `CPVPN_WIRE_CLOCK_JITTER_US` chooses the amplitude, but cannot take it below
+    /// [`JITTER_FLOOR_US`] (the same floor `tools/vault_vm.py` enforces on the Cypherpunk
+    /// setting, so the environment cannot undercut the mode the user selected) unless the
+    /// explicit lab hatch is set. The grid still wins: a third of the step is the ceiling,
+    /// and at the `line` class that is already below the floor, so the floor yields to it.
     fn jitter_ns(&self) -> u64 {
-        let step = self.step_ns();
-        let max_safe = step / 3;
-        if let Ok(raw) = std::env::var("CPVPN_WIRE_CLOCK_JITTER_US")
-            && let Ok(us) = raw.parse::<u64>()
-        {
-            return (us.saturating_mul(1_000)).min(max_safe);
+        let requested = std::env::var("CPVPN_WIRE_CLOCK_JITTER_US")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map(|us| us.saturating_mul(1_000));
+        self.jitter_ns_with(requested, Self::allow_weak_jitter_from_env())
+    }
+
+    /// [`Self::jitter_ns`] with the request and the lab hatch supplied, so the floor is
+    /// testable without mutating the environment of a parallel test run.
+    fn jitter_ns_with(&self, requested_ns: Option<u64>, lab: bool) -> u64 {
+        let max_safe = self.step_ns() / 3;
+        let floor = (JITTER_FLOOR_US * 1_000).min(max_safe);
+        if lab {
+            // Deterministic clock tests ask for 0; only this hatch grants it.
+            return requested_ns.unwrap_or(0).min(max_safe);
         }
-        max_safe.min(75_000)
+        requested_ns
+            .unwrap_or(JITTER_DEFAULT_US * 1_000)
+            .clamp(floor, max_safe.max(floor))
+    }
+
+    /// Opt-in escape hatch (`CPVPN_WIRE_CLOCK_JITTER_LAB=1`) permitting a slot jitter below
+    /// the floor, including `0` to disable it for deterministic clock measurements. Default
+    /// `false`, so no plain environment variable can weaken the timing defense.
+    fn allow_weak_jitter_from_env() -> bool {
+        std::env::var("CPVPN_WIRE_CLOCK_JITTER_LAB").ok().as_deref() == Some("1")
     }
 
     /// Opt-in escape hatch (`CPVPN_WIRE_CLOCK_ALLOW_TCP_FALLBACK=1`) permitting TCP fallback
@@ -1412,6 +1435,13 @@ impl WireClock {
             == Some("1")
     }
 }
+
+/// The smallest slot jitter the wire clock will use, in microseconds. Mirrors
+/// `CYPHERPUNK_JITTER_MIN_US` in `tools/vault_vm.py`: the Cypherpunk mode floor and the
+/// implementation's floor have to be the same number, or one of them is decoration.
+const JITTER_FLOOR_US: u64 = 50;
+/// The slot jitter used when nothing asks for a specific amplitude (`CYPHERPUNK_JITTER_DEFAULT_US`).
+const JITTER_DEFAULT_US: u64 = 75;
 
 /// The wire clock runs 5% faster than the carrier so bursts drain 2.5x faster than 1.02
 /// while keeping the wire 100% constant-rate (spare slots carry identical full-size decoys).
@@ -3444,6 +3474,41 @@ mod tests {
             (45.0..=75.0).contains(&std_us),
             "expected ~61 us IAT std to mask 4-16 us softirq jitter, got {std_us:.1} us"
         );
+    }
+
+    #[test]
+    fn the_environment_cannot_take_the_slot_jitter_below_its_floor() {
+        let clock = WireClock {
+            packets_per_second: 4_000.0,
+            lookahead: Duration::from_millis(30),
+        };
+        let step = clock.step_ns();
+        let floor = JITTER_FLOOR_US * 1_000;
+
+        // Nothing asked for an amplitude: the documented default.
+        assert_eq!(clock.jitter_ns_with(None, false), JITTER_DEFAULT_US * 1_000);
+        // Asking for none, or for less than the floor, gets the floor.
+        assert_eq!(clock.jitter_ns_with(Some(0), false), floor);
+        assert_eq!(clock.jitter_ns_with(Some(10_000), false), floor);
+        // Asking for more is honoured, up to a third of the grid step. Note the grid
+        // ceiling at this class (about 83 us) is below the 150 us the Cypherpunk schema
+        // permits, so a larger request is clamped here rather than refused there.
+        assert_eq!(clock.jitter_ns_with(Some(80_000), false), 80_000);
+        assert_eq!(clock.jitter_ns_with(Some(150_000), false), step / 3);
+        assert_eq!(clock.jitter_ns_with(Some(u64::MAX), false), step / 3);
+        // Only the lab hatch can disable it, for deterministic clock measurements.
+        assert_eq!(clock.jitter_ns_with(Some(0), true), 0);
+
+        // At the line class a third of the step is already under the floor, and the grid
+        // has to win or consecutive slots could reorder.
+        let line = WireClock {
+            packets_per_second: 16_000.0,
+            lookahead: Duration::from_millis(30),
+        };
+        let ceiling = line.step_ns() / 3;
+        assert!(ceiling < floor, "the line class should be the tight case");
+        assert_eq!(line.jitter_ns_with(None, false), ceiling);
+        assert_eq!(line.jitter_ns_with(Some(0), false), ceiling);
     }
 
     #[test]

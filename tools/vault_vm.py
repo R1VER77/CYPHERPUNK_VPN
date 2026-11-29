@@ -20,6 +20,7 @@ accepted for backward compatibility.
 from __future__ import annotations
 
 import base64
+import copy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -53,6 +54,9 @@ TIER_ALIASES: dict[str, str] = {
 }
 
 CYPHERPUNK_JITTER_MIN_US = 50
+# The implementation also clamps to a third of the wire clock's grid step (`JITTER_FLOOR_US`
+# and `jitter_ns_with` in src/cloak.rs), which at the `fast` class is about 83 us, so a
+# request above that is clamped down rather than refused here.
 CYPHERPUNK_JITTER_MAX_US = 150
 CYPHERPUNK_JITTER_DEFAULT_US = 75
 CYPHERPUNK_JITTER_WARN_BELOW_US = 65
@@ -63,6 +67,7 @@ CYPHERPUNK_CUSTOM_SCHEMA: dict[str, dict] = {
     "signer_isolation": {
         "label": "Key & Signer Isolation",
         "default": "hardware_vm",
+        "enforcement": "applied",
         "options": {
             "hardware_vm": {
                 "label": "Hardware token inside isolated signing VM (qrexec / KVM)",
@@ -82,6 +87,11 @@ CYPHERPUNK_CUSTOM_SCHEMA: dict[str, dict] = {
     "cover_defense": {
         "label": "Traffic-Analysis & Timing Defense",
         "default": "wire_clock_strict",
+        # Recorded, not applied: the wire clock is enabled only by CPVPN_WIRE_CLOCK_PPS,
+        # which no production path sets, and its availability gate has not passed
+        # (227/240 page loads on 2026-11-29, docs/WF_REPLICATION.md). Owner decision
+        # 2026-11-29: do not promote it for this tier until that gate passes.
+        "enforcement": "recorded_only",
         "options": {
             "wire_clock_strict": {
                 "label": "Kernel SO_TXTIME Wire-Clock + CSPRNG SlotJitter (TCP downgrade refused)",
@@ -101,6 +111,9 @@ CYPHERPUNK_CUSTOM_SCHEMA: dict[str, dict] = {
     "hop_topology": {
         "label": "Multi-Hop Path Topology",
         "default": "multi_hop_bridge",
+        # The hop count comes from the operator-signed profile, so this is checked
+        # against the enrolled chain rather than configured locally.
+        "enforcement": "verified_against_profile",
         "options": {
             "multi_hop_bridge": {
                 "label": "3-hop client -> bridge -> relay -> exit",
@@ -118,20 +131,23 @@ CYPHERPUNK_CUSTOM_SCHEMA: dict[str, dict] = {
         },
     },
     "dns_time": {
-        "label": "DNS & Authenticated Time",
-        "default": "multi_dot_pq_strict_nts",
+        "label": "DNS Privacy",
+        "default": "multi_dot_pq_pinned",
+        # Authenticated time (RFC 8915 NTS) is not implemented anywhere in this tree, so it
+        # is not offered here. See docs/ROADMAP.md.
+        "enforcement": "applied",
         "options": {
-            "multi_dot_pq_strict_nts": {
-                "label": "Multi-upstream PQ DoT (X25519MLKEM768) + pinned strict RFC 8915 NTS",
+            "multi_dot_pq_pinned": {
+                "label": "Multiple pinned upstream PQ DoT resolvers (X25519MLKEM768), fail closed",
                 "level": "cypherpunk",
                 "warning": None,
             },
             "multi_dot_pq": {
-                "label": "Multi-upstream PQ DoT without strict NTS server pin (Advanced floor)",
+                "label": "Multiple upstream PQ DoT resolvers without failing closed (Advanced floor)",
                 "level": "advanced",
                 "warning": (
-                    "Authenticated time pinning relaxed from strict RFC 8915 NTS pinning while "
-                    "retaining multi-upstream PQ DoT (matches Advanced mode)."
+                    "DNS privacy relaxed: a failing pinned upstream may be skipped rather than "
+                    "refused, while multi-upstream PQ DoT is retained (matches Advanced mode)."
                 ),
             },
         },
@@ -139,6 +155,7 @@ CYPHERPUNK_CUSTOM_SCHEMA: dict[str, dict] = {
     "app_containment": {
         "label": "Application & Browser Containment",
         "default": "ephemeral_browser_wipe",
+        "enforcement": "applied",
         "options": {
             "ephemeral_browser_wipe": {
                 "label": "Isolated namespace + overwrite-on-exit ephemeral browser profile",
@@ -165,8 +182,43 @@ def default_cypherpunk_custom() -> dict:
     return out
 
 
+ENFORCEMENT_NOTES: dict[str, str] = {
+    "applied": "applied by the connect path",
+    "verified_against_profile": "checked against the operator-signed profile; refuses to connect if the chain does not provide it",
+    "recorded_only": "recorded only, not yet applied (its acceptance gate has not passed)",
+}
+
+
+def _check_schema() -> None:
+    """Refuse to load a policy table that could relax protection without warning.
+
+    Raised at import rather than asserted, so the check survives `python -O`: a weaker
+    option whose `warning` is empty would otherwise be accepted silently, and the
+    owner's requirement is that every relaxation is announced.
+    """
+    for key, spec in CYPHERPUNK_CUSTOM_SCHEMA.items():
+        if spec.get("enforcement") not in ENFORCEMENT_NOTES:
+            raise VaultVmError(f"Cypherpunk setting {key!r} has no known enforcement")
+        for value, opt in spec["options"].items():
+            if opt["level"] != "cypherpunk" and not opt.get("warning"):
+                raise VaultVmError(f"Cypherpunk setting {key}={value} relaxes protection with no warning")
+
+
+def custom_schema_copy() -> dict:
+    """A deep copy of the policy table, so a caller cannot mutate the live schema."""
+    return copy.deepcopy(CYPHERPUNK_CUSTOM_SCHEMA)
+
+
+def enforcement_of(key: str) -> str:
+    """How setting `key` is enforced: see `ENFORCEMENT_NOTES`."""
+    return CYPHERPUNK_CUSTOM_SCHEMA[key]["enforcement"]
+
+
 class VaultVmError(ValueError):
     """Raised when a vault-vm operation, tier requirement, or Cypherpunk floor check fails closed."""
+
+
+_check_schema()
 
 
 def normalize_tier_id(tier_id: str) -> str:
@@ -196,6 +248,7 @@ def validate_cypherpunk_custom(custom: dict | None) -> dict:
             "utmost_layers_total": len(CYPHERPUNK_CUSTOM_SCHEMA),
             "weakened_from_max": False,
             "at_or_above_advanced_floor": True,
+            "enforcement": {key: enforcement_of(key) for key in CYPHERPUNK_CUSTOM_SCHEMA},
             "warnings": [],
         }
     if not isinstance(custom, dict):
@@ -246,7 +299,18 @@ def validate_cypherpunk_custom(custom: dict | None) -> dict:
             "keep at least one Cypherpunk utmost-protection layer enabled or select Advanced mode instead."
         )
 
-    weakened = len(warnings) > 0
+    # Computed, not asserted: a claim about the settings must be derived from them, or a
+    # later schema edit could leave it saying "True" about something it no longer covers.
+    at_floor = all(
+        CYPHERPUNK_CUSTOM_SCHEMA[key]["options"][value]["level"] in ("advanced", "cypherpunk")
+        for key, value in resolved.items()
+        if key in CYPHERPUNK_CUSTOM_SCHEMA
+    )
+    if not at_floor:
+        raise VaultVmError("Cypherpunk custom settings fell below the Advanced-mode floor")
+
+    # Derived from the levels rather than from how many warnings happened to be emitted.
+    weakened = utmost_active < len(CYPHERPUNK_CUSTOM_SCHEMA)
     if weakened:
         warnings.insert(
             0,
@@ -259,8 +323,66 @@ def validate_cypherpunk_custom(custom: dict | None) -> dict:
         "utmost_layers_active": utmost_active,
         "utmost_layers_total": len(CYPHERPUNK_CUSTOM_SCHEMA),
         "weakened_from_max": weakened,
-        "at_or_above_advanced_floor": True,
+        "at_or_above_advanced_floor": at_floor,
+        "enforcement": {key: enforcement_of(key) for key in CYPHERPUNK_CUSTOM_SCHEMA},
         "warnings": warnings,
+    }
+
+
+def required_hops(settings: dict) -> int:
+    """How many hops the enrolled chain must provide for `settings`."""
+    return 3 if settings.get("hop_topology") == "multi_hop_bridge" else 2
+
+
+def verify_profile(settings: dict, profile: dict) -> None:
+    """Refuse `settings` that the operator-signed profile cannot deliver.
+
+    The hop count is signed by the operator at enrolment, so selecting a 3-hop topology
+    cannot configure one into existence. Checking it here, at the point of use, is what
+    keeps the saved mode from being a label: a device enrolled on a 2-hop chain is told
+    to re-enroll or to relax the setting, rather than connecting while reporting
+    Cypherpunk mode.
+    """
+    want = required_hops(settings)
+    have = profile.get("hops")
+    if not isinstance(have, int):
+        raise VaultVmError("the enrolled profile does not state its hop count")
+    if have < want:
+        raise VaultVmError(
+            f"this security mode needs a {want}-hop chain but the enrolled profile provides {have}; "
+            "enroll a longer chain or set hop_topology=two_hop_pinned"
+        )
+
+
+def applied_settings(settings: dict) -> dict:
+    """What the connect path should do for `settings`, and what it cannot do yet.
+
+    Returns `env` (process environment for the daemons), `ephemeral_browser` (whether a
+    protected app launch gets a disposable browser profile), `dns_fail_closed`, and
+    `recorded_only`: the settings that are stored but not acted on, each with the reason,
+    so a caller can tell the user instead of implying more than is delivered.
+    """
+    env: dict[str, str] = {}
+    recorded: dict[str, str] = {}
+
+    for key, value in settings.items():
+        if key not in CYPHERPUNK_CUSTOM_SCHEMA:
+            continue
+        if enforcement_of(key) == "recorded_only":
+            recorded[key] = value
+
+    # Only meaningful while the wire clock runs, which today is the lab and bench tools.
+    jitter = settings.get("wire_clock_jitter_us")
+    if isinstance(jitter, int) and not isinstance(jitter, bool):
+        env["CPVPN_WIRE_CLOCK_JITTER_US"] = str(jitter)
+
+    return {
+        "env": env,
+        "ephemeral_browser": settings.get("app_containment") == "ephemeral_browser_wipe",
+        "dns_fail_closed": settings.get("dns_time") == "multi_dot_pq_pinned",
+        "signer_in_vm": settings.get("signer_isolation") == "hardware_vm",
+        "required_hops": required_hops(settings),
+        "recorded_only": recorded,
     }
 
 
@@ -360,14 +482,15 @@ def evaluate_tiers(env: SecurityEnvironment) -> dict:
         "protection_mode": "nitrokey",
         "transport": "qrexec" if env.qubes_available else ("unix-vm" if env.has_vm_isolation else "unavailable"),
         "summary": (
-            "Hardware key attached only to an isolated signing VM, plus strict NTS, kernel wire-clock with "
-            "SlotJitter, 3-hop bridge chain, and ephemeral browser profiles. Supports custom utmost-protection "
-            "variations with an enforced Advanced-mode floor and warnings."
+            "Hardware key attached only to an isolated signing VM, multiple pinned PQ DoT resolvers, a 3-hop "
+            "bridge chain required of the enrolled profile, and ephemeral browser profiles. Supports custom "
+            "utmost-protection variations with an enforced Advanced-mode floor and warnings. The kernel "
+            "wire-clock timing defense is recorded but not yet applied: its availability gate has not passed."
         ),
         "boundary": "Defeats VPN-VM root compromise, offline disk theft, and silent signing; hypervisor/dom0 remains in trust boundary.",
         "missing": cp_missing,
         "custom_defaults": default_cypherpunk_custom(),
-        "custom_schema": CYPHERPUNK_CUSTOM_SCHEMA,
+        "custom_schema": custom_schema_copy(),
         "jitter_bounds_us": [CYPHERPUNK_JITTER_MIN_US, CYPHERPUNK_JITTER_MAX_US],
     }
     recommended = "cypherpunk" if cypherpunk["available"] else ("advanced" if advanced["available"] else "basic")

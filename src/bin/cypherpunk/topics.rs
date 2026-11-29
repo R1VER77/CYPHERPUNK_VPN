@@ -32,7 +32,7 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "security-level",
-        summary: "detect hardware keys and choose Standard, Safer, or Safest",
+        summary: "detect hardware keys and choose Basic, Advanced, or Cypherpunk",
         body: include_str!("../../../docs/cli/security-level.md"),
     },
     Topic {
