@@ -256,10 +256,27 @@ async fn a_session_key_is_admitted_only_when_its_identity_and_device_both_vouch_
 }
 
 #[test]
-fn only_ml_dsa_65_is_verifiable() {
+fn only_fips_204_ml_dsa_is_verifiable_and_we_still_issue_category_3() {
     let algorithms = tls::pq_signatures();
-    assert_eq!(algorithms.mapping.len(), 1);
-    assert_eq!(algorithms.mapping[0].0, tls::SIGNATURE_SCHEME);
+    // Exactly the accepted list, nothing more: no classical scheme may creep in.
+    let accepted: Vec<_> = algorithms.mapping.iter().map(|(s, _)| *s).collect();
+    assert_eq!(accepted, tls::ACCEPTED_SIGNATURE_SCHEMES.to_vec());
+    for scheme in &accepted {
+        assert!(
+            matches!(
+                scheme,
+                rustls::SignatureScheme::ML_DSA_65 | rustls::SignatureScheme::ML_DSA_87
+            ),
+            "{scheme:?} is not a FIPS 204 ML-DSA scheme"
+        );
+    }
+    // We accept category 5 so it can be migrated to, but we still issue category 3.
+    // If this flips, the cutover happened and the accepted list must drop ML-DSA-65.
+    assert_eq!(tls::SIGNATURE_SCHEME, rustls::SignatureScheme::ML_DSA_65);
+    assert!(
+        tls::ACCEPTED_SIGNATURE_SCHEMES.contains(&tls::SIGNATURE_SCHEME),
+        "we must accept what we issue"
+    );
 }
 
 /// The server name and ALPN offers of one ClientHello.

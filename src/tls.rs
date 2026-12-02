@@ -47,10 +47,32 @@ pub fn layer_payload(ip_mtu: usize, layers: usize, index: usize) -> u16 {
     }
     QUIC_MIN_PAYLOAD + LAYER_STEP * (layers - 1 - index) as u16
 }
-/// The only accepted authentication algorithm: ML-DSA-65 (FIPS 204), for certificate
-/// chains and for the TLS 1.3 CertificateVerify of both peers.
+/// The algorithm this build's own identities are issued under: ML-DSA-65 (FIPS 204),
+/// for certificate chains and for the TLS 1.3 CertificateVerify of both peers.
 pub const SIGNATURE_SCHEME: rustls::SignatureScheme = rustls::SignatureScheme::ML_DSA_65;
-/// The certificate signature algorithms webpki accepts: ML-DSA-65 only.
+
+/// The authentication algorithms a peer may present. Both are FIPS 204 ML-DSA; nothing
+/// classical is accepted, and a correctly pinned ECDSA deployment is still refused.
+///
+/// ML-DSA-87 is accepted but not yet issued. CIRG's advice after the 30 November
+/// Module-LWE results is to take the highest security level each application supports,
+/// and ML-DSA-87 is NIST category 5 against ML-DSA-65's category 3 -- the attack cost is
+/// exponential in the rank, which is what category 5 raises. Accepting it has to land
+/// before any identity can be issued under it, exactly as `kem_seal_auto` had to precede
+/// a v2 enrollment key.
+///
+/// Be clear about what this step does and does not buy: while both are accepted, the
+/// authentication strength is the *weaker* of the two, so this is a migration path and
+/// not itself a security improvement. The improvement comes at the cutover, when
+/// issuance moves to ML-DSA-87 and this list drops ML-DSA-65 -- a flag day for every
+/// enrolled identity, which is why it is staged rather than done here. See
+/// docs/PQ_LATTICE_RISK_20261201.md and DECISIONS.md D022.
+pub const ACCEPTED_SIGNATURE_SCHEMES: &[rustls::SignatureScheme] = &[
+    rustls::SignatureScheme::ML_DSA_65,
+    rustls::SignatureScheme::ML_DSA_87,
+];
+
+/// The certificate signature algorithms webpki accepts: FIPS 204 ML-DSA only.
 pub fn pq_signatures() -> rustls::crypto::WebPkiSupportedAlgorithms {
     static ALGORITHMS: OnceLock<rustls::crypto::WebPkiSupportedAlgorithms> = OnceLock::new();
     *ALGORITHMS.get_or_init(|| {
@@ -59,15 +81,15 @@ pub fn pq_signatures() -> rustls::crypto::WebPkiSupportedAlgorithms {
             .mapping
             .iter()
             .copied()
-            .filter(|(scheme, _)| *scheme == SIGNATURE_SCHEME)
+            .filter(|(scheme, _)| ACCEPTED_SIGNATURE_SCHEMES.contains(scheme))
             .collect();
         let all: Vec<_> = mapping
             .iter()
             .flat_map(|(_, algorithms)| algorithms.iter().copied())
             .collect();
         assert!(
-            mapping.len() == 1 && !all.is_empty(),
-            "ML-DSA-65 verification unavailable"
+            mapping.len() == ACCEPTED_SIGNATURE_SCHEMES.len() && !all.is_empty(),
+            "ML-DSA verification unavailable"
         );
         // Leaked once per process: rustls requires 'static algorithm tables.
         rustls::crypto::WebPkiSupportedAlgorithms {

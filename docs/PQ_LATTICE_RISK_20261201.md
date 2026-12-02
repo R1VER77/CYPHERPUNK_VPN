@@ -129,6 +129,35 @@ single-family. The gate for turning it on is a final FIPS 207 and `hqc-kem` reac
 are the surfaces where harvest-now-decrypt-later actually applies. That is the next piece of
 work, and it is larger, because rustls owns that key schedule.
 
+## Signature family diversity: assessed, staged, not done
+
+Authentication rests on ML-DSA-65 alone (`src/tls.rs`), a single lattice family, which
+`AGENTS.md` says should not happen. It ranks below the key-exchange work because by the
+inventory's own taxonomy a signature break is not retroactive, and the assessment landed
+on staging rather than shipping:
+
+- **ML-DSA-87 is now accepted, not issued.** `rustls 0.23.46` and `aws-lc-rs 1.19.0`
+  support it for signing and verification, and `ACCEPTED_SIGNATURE_SCHEMES` now lists it
+  beside ML-DSA-65. Accepting it had to land before any identity could be issued under
+  it. Be clear what this buys: while both are accepted, the strength is the **weaker** of
+  the two, so this is a migration path, not yet an improvement. The gain comes at the
+  cutover, when issuance moves to category 5 and the list drops ML-DSA-65 -- a flag day
+  for every enrolled identity.
+- **A hash-based second family is blocked on a runtime dependency.** SLH-DSA is absent
+  from the pinned `cryptography` 50 and reachable only through OpenSSL 3.5 by `ctypes`,
+  the way `tools/shared_pq.py` does it, with 17,088-byte signatures. Putting that on the
+  core enrollment or descriptor path would make every node hard-require OpenSSL 3.5 --
+  which is exactly why the shared-access pilot that already does this is disabled by
+  default. The three-family pattern is built and tested there
+  (`tools/shared_pq.py:259-311`, `tools/test_shared_session.py:343-446`) and is ready to
+  lift once that dependency is acceptable.
+- **Per-session leaves stay ML-DSA-65 deliberately.** Volume is high and lifetime is
+  capped at 12 hours; SLH-DSA's signing cost is the wrong trade there, which is also the
+  CSA's advice. This is a decision, not an oversight.
+- **The Basic tier's consent key has no post-quantum half at all** and is now named as
+  exception 8 in [PQ_INVENTORY.md](PQ_INVENTORY.md), with an additive ML-DSA-65 half as
+  its replacement path.
+
 ## What we are not doing
 
 - **Not replacing ML-KEM or ML-DSA.** Both CIRG and the CSA say to continue deploying them, and

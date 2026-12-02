@@ -33,7 +33,7 @@ falling back. Authentication is a separate property:** post-quantum on the inner
 (ML-DSA-65 certificates) and on the cloak (protocol v2: both ends prove the enrolled
 symmetric key with a role-separated HMAC over the hybrid exporter; the ECDSA certificate is
 a facade), but classical on the exit's DNS upstream (WebPKI). Enrolment bundles carry both
-an Ed25519 and an ML-DSA-65 signature. The seven exceptions below are named, with what each
+an Ed25519 and an ML-DSA-65 signature. The eight exceptions below are named, with what each
 one exposes. The claim never says "post-quantum throughout" while one of them stands, and
 the cloak v2 composition is this project's own, tested but not independently reviewed.
 
@@ -131,6 +131,19 @@ classical authentication that only an active, quantum-capable attacker could exp
    (a forger mints vouchers, buying rate class, not decryption). Contained the same way -
    monthly epoch keys bound the window, and the double-spend ledger plus supply audit make
    forgery loud. It follows exception 1 to the lattice or STARK replacement.
+
+8. **The Basic tier's session-consent key** (`tools/vault_vm.py`, `VaultVmStore`): **Ed25519
+   only, with no post-quantum half.** The hardwareless Basic tier seals its master secret and
+   this consent key in a passphrase `scrypt` + `AES-256-GCM` vault; the key signs the session
+   statement that the Advanced and Cypherpunk tiers get from a FIDO2 device instead. Sealing
+   is symmetric, so what is at rest is not forgeable by a quantum adversary -- the exposure is
+   forgery of a *consent assertion*, which like every signature on this list needs a
+   cryptographically relevant quantum computer at the time of the session, not later, and
+   which an attacker must combine with the passphrase or the vault file to be worth anything.
+   Named on 1 December 2026 during the lattice review; the other tiers are unaffected.
+   **Replacement path:** an additive ML-DSA-65 half, which `cryptography` 50 supports directly,
+   behind a vault schema bump so existing vaults keep opening -- the same shape as the
+   `kem_open` schema dispatch. Not done here because it changes a user's on-disk vault format.
 
 ## Not in the product
 
