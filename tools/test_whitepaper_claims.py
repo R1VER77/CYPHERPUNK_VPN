@@ -11,13 +11,15 @@ paper cannot quietly reintroduce an unconditional claim the review struck:
 - REQUIRED: the honesty labels a whitepaper must carry (synthetic traces,
   measured versus proposed, chance-level classification);
 - SCAN: every whitepaper artifact under docs/ (whitepaper*, WHITEPAPER*),
-  which is empty today - the day one is added, the gate activates by itself.
+  including text extracted from the published PDF when Poppler is installed.
 
 The gate is deliberately separate from the review prose: prose can be
 reworded, a failing test cannot be missed.
 """
 
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -58,8 +60,7 @@ REQUIRED = {
     "measured": "figures must separate measured from proposed",
 }
 
-# Where a whitepaper artifact would live; empty today, and that fact is part
-# of the gate (the scan turns itself on the moment one appears).
+# Text artifacts are scanned directly. The PDF is verified and scanned separately.
 ARTIFACT_GLOBS = ("whitepaper*.md", "WHITEPAPER*.md", "whitepaper*.py")
 
 
@@ -101,14 +102,29 @@ def missing_labels(text: str) -> list[tuple[str, str]]:
 
 
 class RegenerationGateTests(unittest.TestCase):
-    def test_no_whitepaper_artifact_exists_yet_and_the_gate_is_armed(self):
-        found = artifacts()
-        self.assertEqual(
-            found,
-            [],
-            "a whitepaper artifact appeared: the gate below now governs it, "
-            "and this test should be updated to scan it explicitly",
+    def assert_publication_claims(self, text: str):
+        self.assertEqual(violations(text), [])
+        self.assertEqual(missing_labels(text), [])
+
+    def test_whitepaper_source_passes_the_claims_gate(self):
+        self.assertIn(DOCS / "WHITEPAPER.md", artifacts())
+        for path in artifacts():
+            with self.subTest(path=path):
+                self.assert_publication_claims(path.read_text())
+
+    def test_whitepaper_pdf_is_published(self):
+        with (DOCS / "WHITEPAPER.pdf").open("rb") as pdf:
+            self.assertEqual(pdf.read(5), b"%PDF-")
+
+    @unittest.skipUnless(shutil.which("pdftotext"), "Poppler is required for PDF text extraction")
+    def test_whitepaper_pdf_passes_the_claims_gate(self):
+        extracted = subprocess.run(
+            ["pdftotext", DOCS / "WHITEPAPER.pdf", "-"],
+            check=True,
+            capture_output=True,
+            text=True,
         )
+        self.assert_publication_claims(extracted.stdout)
 
     def test_the_blocklist_matches_the_reviews_own_words(self):
         review = (DOCS / "RESEARCH_REVIEW_20261118.md").read_text()

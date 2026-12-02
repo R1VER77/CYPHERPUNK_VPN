@@ -8,6 +8,8 @@
 
 # cypherpunk_vpn — managed Linux client
 
+**White paper** · [PDF](docs/WHITEPAPER.pdf) · [Read on GitHub](docs/WHITEPAPER.md)
+
 A Rust VPN data plane with signed enrollment, hardware-bound sessions, automatic networking, a persistent kill switch, DNS isolation, real GotaTun/Maybenot DAITA on your link to the first hop and paced, encrypted constant-rate links (over UDP or TCP) between every pair of servers behind it, and the original two hybrid post-quantum QUIC layers. The cloud relay never holds the inner tunnel keys. No existing VPN is automatically replaced during build or installation.
 
 ```mermaid
@@ -46,7 +48,7 @@ flowchart LR
     ExitDNS -->|"PQ DoT or DNSSEC"| Internet
 ```
 
-WireGuard is the outer carrier, implemented by a vendored **GotaTun 0.10.2** (`vendor/gotatun`), with its actual DAITA integration and public **Maybenot 2.2.2** defense machines. Its ChaCha20-Poly1305 encryption and 256-bit PSK supplement the existing **two TLS 1.3 X25519 + ML-KEM-768 / AES-256-GCM layers**. WireGuard alone is not advertised as native ML-KEM. Authentication is post-quantum too: both QUIC layers accept **only ML-DSA-65** (FIPS 204) certificate chains and TLS 1.3 CertificateVerify signatures, and operator enrollment bundles require **both the classical operator signature and ML-DSA-65** (plus an optional **third operator signature half** from an **ML-DSA-44** FIDO2 credential on a separate hardware key, `cypherpunk init --pq-vault`, schema 3). The hardware path uses the enrolled FIDO2 credential’s COSE algorithm; the software laboratory signer uses Ed25519. A correctly pinned classical (ECDSA) deployment is refused; the Rust tests prove this and fail if the restriction is removed. The listed VPN network layers enforce their hybrid key-exchange policy; compatibility dependencies and exceptions are named in the inventory. Authentication is post-quantum on the inner tunnels (ML-DSA-65, augmented by per-session hardware FIDO2 authorization when a device key is pinned) and on the cloak (protocol v2: both ends prove the enrolled key with a role-separated HMAC over the hybrid exchange; its browser-facing certificate is an ECDSA facade), while exit DNS either authenticates its DoT upstream (`X25519MLKEM768` enforced) with classical WebPKI signatures or resolves names directly on the exit with a local DNSSEC-validating recursive Unbound resolver (`cypherpunk init --dns-recursive`). [docs/PQ_INVENTORY.md](docs/PQ_INVENTORY.md) separates key exchange from authentication for each layer, with enforcing code, tests and the five named exceptions. The local FIDO PIN/secret channel over USB uses P-256 (CTAP PIN/UV protocols 1 and 2) and is flagged on every key; the full-stack PQ/SafeCurves mandate is a migration target, not a qualification of that hardware boundary.
+WireGuard is the outer carrier, implemented by a vendored **GotaTun 0.10.2** (`vendor/gotatun`), with its actual DAITA integration and public **Maybenot 2.2.2** defense machines. Its ChaCha20-Poly1305 encryption and 256-bit PSK supplement the existing **two TLS 1.3 X25519 + ML-KEM-768 / AES-256-GCM layers**. WireGuard alone is not advertised as native ML-KEM. Authentication is post-quantum too: both QUIC layers accept **only ML-DSA-65** (FIPS 204) certificate chains and TLS 1.3 CertificateVerify signatures, and operator enrollment bundles require **both the classical operator signature and ML-DSA-65** (plus an optional **third operator signature half** from an **ML-DSA-44** FIDO2 credential on a separate hardware key, `cypherpunk init --pq-vault`, schema 3). The hardware path uses the enrolled FIDO2 credential’s COSE algorithm; the software laboratory signer uses Ed25519. A correctly pinned classical (ECDSA) deployment is refused; the Rust tests prove this and fail if the restriction is removed. The listed VPN network layers enforce their hybrid key-exchange policy; compatibility dependencies and exceptions are named in the inventory. Authentication is post-quantum on the inner tunnels (ML-DSA-65, augmented by per-session hardware FIDO2 authorization when a device key is pinned) and on the cloak (protocol v2: both ends prove the enrolled key with a role-separated HMAC over the hybrid exchange; its browser-facing certificate is an ECDSA facade), while exit DNS either authenticates its DoT upstream (`X25519MLKEM768` enforced) with classical WebPKI signatures or resolves names directly on the exit with a local DNSSEC-validating recursive Unbound resolver (`cypherpunk init --dns-recursive`). [docs/PQ_INVENTORY.md](docs/PQ_INVENTORY.md) separates key exchange from authentication for each layer, with enforcing code, tests and the named exceptions. The local FIDO PIN/secret channel over USB uses P-256 (CTAP PIN/UV protocols 1 and 2) and is flagged on every key; the full-stack PQ/SafeCurves mandate is a migration target, not a qualification of that hardware boundary.
 
 ## Post-quantum security architecture
 
@@ -77,7 +79,7 @@ flowchart TB
 
 *Conceptual nesting diagram (not a literal byte-offset packet trace): **WireGuard itself remains classical X25519 with a hybrid-sealed 256-bit PSK supplement**; the inner QUIC tunnel layers independently enforce hybrid post-quantum key exchange and pure ML-DSA-65 authentication.*
 
-### Identity, authentication, exit DNS paths and the five named exceptions
+### Identity, authentication, exit DNS paths and the named exceptions
 
 ```mermaid
 flowchart LR
@@ -99,7 +101,7 @@ flowchart LR
         ExitSrv -->|"App traffic"| WebEgress
     end
 
-    subgraph ExceptionsBox["3. Five Named Exceptions to Full-Stack PQ (docs/PQ_INVENTORY.md)"]
+    subgraph ExceptionsBox["3. Selected Exceptions to Full-Stack PQ (docs/PQ_INVENTORY.md)"]
         Ex1["Exception 1 (Loud / Contained): Mesh contribution credits<br/>Chaum blind RSA-FDH (IT blindness, classical unforgeability;<br/>bounded by 2-day epoch keys, inflation alarm & v1.0 STARK replacement)"]
         Ex2["Exception 2: I2P front internal tunnel routing (--front i2p)<br/>Classical X25519/Ed25519 I2P routers (carries hybrid PQ cloak + QUIC inside)"]
         Ex3["Exception 3: Fast-lane traffic beyond the exit<br/>Destination TLS depends on the remote website & client application"]
@@ -129,7 +131,7 @@ flowchart LR
 | **Exit DoT** (default DNS) | Hybrid PQ enforced (`X25519MLKEM768` only; fails closed otherwise) | Classical WebPKI (Exception 4) |
 | **Recursive Unbound** (`--dns-recursive`, opt-in) | Plain DNS to authoritative servers (Exception 5) | Classical DNSSEC (Exception 5) |
 
-**The architectural summary:** `cypherpunk_vpn` is a three-boundary encrypted carrier with independently enforced post-quantum inner tunnels, forward-secret paced inter-server links, hardware-linked session identity controls, and constant-rate traffic-analysis defenses. Because of the five named exceptions in [docs/PQ_INVENTORY.md](docs/PQ_INVENTORY.md) (mesh blind-RSA credit unforgeability, I2P internal routing, traffic past the fast-lane exit, exit DoT WebPKI authentication, and opt-in recursive plain DNS/DNSSEC) and the local USB CTAP `P-256` channel, it is documented accurately as a **hybrid post-quantum network architecture** rather than an unconditionally post-quantum system.
+**The architectural summary:** `cypherpunk_vpn` is a three-boundary encrypted carrier with independently enforced post-quantum inner tunnels, forward-secret paced inter-server links, hardware-linked session identity controls, and constant-rate traffic-analysis defenses. The **hybrid post-quantum network architecture** has named exceptions, including cloud contribution and voucher cryptography, optional I2P routing, DNS authentication, and the local USB CTAP `P-256` channel. The per-layer record lists these boundaries. [Cryptographic inventory](docs/PQ_INVENTORY.md).
 
 ## Principles and roadmap
 
@@ -532,6 +534,18 @@ python3 tools/vm_validation.py --base debian-13-genericcloud-amd64.qcow2 --work 
 ```
 
 The managed test exercises actual WireGuard/DAITA, both PQ layers, TCP and UDP paced server links, server fee-guard caps and egress locks, system DNS over an isolated TLS upstream, NAT, IPv4/IPv6 and WebRTC/STUN leak blocking, certificate rotation, hardware-bound session authorization, the defense profile, crashes, recovery, and explicit unlock. It first demonstrates a working unencrypted fallback route, then verifies that the whole-device guard blocks it. All network/DNS changes are confined to disposable namespaces. See [current validation](docs/MANAGED_VALIDATION.md).
+
+### Render the white paper
+
+Regenerate the A4 PDF from the repository root with Docker.
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" --network none \
+  -e HOME=/tmp -e SOURCE_DATE_EPOCH=1796179488 -v "$PWD:/data" -w /data \
+  pandoc/latex@sha256:dd0dd153f681ec264094c04011e34459e8de61fe95712020ab4dfbff1117b015 \
+  --from=markdown --pdf-engine=lualatex --template=docs/whitepaper-layout.tex \
+  docs/WHITEPAPER.md -o docs/WHITEPAPER.pdf
+```
 
 ## Hardware keys
 

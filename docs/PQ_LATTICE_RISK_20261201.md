@@ -1,8 +1,7 @@
 # Lattice risk review, 1 December 2026
 
 A standing assessment of what the 30 November 2026 Module-LWE results mean for this project,
-written so the next person does not have to re-derive it. It is a **hedge, not an incident**:
-nothing deployed is broken, no key is at risk, and no parameter needs changing today.
+The published analysis gives no practical attack on the deployed parameter sets. The review tracks the risk of relying on one post-quantum family.
 
 Companion to [PQ_INVENTORY.md](PQ_INVENTORY.md), which remains the authoritative per-layer
 record. This file adds only the risk analysis and the trigger conditions.
@@ -15,8 +14,9 @@ The results were found by an internal research model; the formalization was writ
 models and machine-checked against Lean's three standard axioms (`propext`,
 `Classical.choice`, `Quot.sound`). The headline paper is *"Galactic quasi-polynomial quantum
 algorithms for integral and module lattices"*, which gives a quantum algorithm for **search
-Module-LWE** over power-of-two cyclotomic rings. Module-LWE is the assumption beneath ML-KEM
-and ML-DSA, and therefore beneath every post-quantum leg this project has.
+Module-LWE** over power-of-two cyclotomic rings. ML-KEM and ML-DSA use module-lattice
+assumptions. The optional paced-link v3 HQC leg uses a code-based assumption, and the
+shared-access pilot also uses a hash-based signature.
 
 Machine-checked means the proofs prove the stated theorems. It does not mean the formal
 statements say what the paper titles say — Anthropic's own repository puts that judgement on
@@ -67,7 +67,7 @@ survive a quantum adversary.
 |---|---|---|---|
 | Inner and outer QUIC tunnels | **1** (lattice) — `X25519MLKEM768` | `src/tls.rs` `provider`, pinned post-handshake at `src/tls.rs:276-281` | **Highest.** Carries user traffic; harvest-now-decrypt-later applies, so a future break is retroactive against traffic recorded today. |
 | Cloak front | **1** (lattice) — same group | `src/cloak.rs` `quic_hybrid`, `tls_hybrid` | Same as the tunnels; the v2 role proof is symmetric over the hybrid exporter, so it inherits the exchange's security. |
-| Links between servers | **1** (lattice) — X25519 + ML-KEM-1024 | `src/link.rs` `session_keys_v2` | Retroactive, but the **KDF** is already dual-family (`HKDF-SHA-512 XOR HKDF-SHA3-512`). The KEM is not. |
+| Links between servers | Default v2 has **1** (lattice). Optional v3 adds HQC-256 for **2** (lattice and code-based). | `src/link.rs` `session_keys_v2`, `session_keys_v3` | Default v2 has one post-quantum KEM assumption despite its dual-hash KDF. The `hqc` feature is off by default. |
 | Carrier PSK sealing | **1** (lattice) — ML-KEM-768 via `kem_seal` | `tools/keyguard.py` | Retroactive. `kem_seal_v2` (X448 + ML-KEM-1024 + dual KDF) exists and is tested but is not yet on the live enrollment path. |
 | Oblivious control plane | **1** (lattice) — HPKE ML-KEM-768 + X25519 | `tools/ohttp.py` | Retroactive but low-value traffic. |
 | TLS authentication | **1** (lattice) — ML-DSA-65, sole accepted scheme | `src/tls.rs:52`, asserted at `:54-78` | **Not retroactive.** Forging needs a cryptographically relevant quantum computer live at connection time. |

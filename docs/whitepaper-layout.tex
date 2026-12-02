@@ -1,0 +1,51 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=27mm]{geometry}
+\usepackage{fontspec}
+\setmainfont{Latin Modern Roman}
+\setsansfont{Latin Modern Sans}
+\setmonofont{Latin Modern Mono}
+\usepackage{microtype}
+\usepackage{longtable,booktabs,array,calc}
+\newcounter{none}
+\usepackage{xcolor}
+\definecolor{linkblue}{HTML}{1A456C}
+\usepackage{hyperref}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=linkblue,
+  urlcolor=linkblue,
+  pdftitle={$title$},
+  pdfauthor={$for(author)$$author$$sep$, $endfor$},
+}
+\urlstyle{same}
+\setcounter{tocdepth}{2}
+\setcounter{secnumdepth}{2}
+\setlength{\emergencystretch}{2em}
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+
+\begin{document}
+\begin{titlepage}
+  \thispagestyle{plain}
+  \centering
+  \vspace*{25mm}
+  {\LARGE\bfseries $title$\par}
+  \vspace{6mm}
+  {\large $subtitle$\par}
+  \vspace{10mm}
+  {$for(author)$$author$$sep$\par$endfor$\par}
+  \vspace{4mm}
+  {$date$\par}
+  \vspace{18mm}
+  \begin{minipage}{0.87\textwidth}
+    \begin{center}\bfseries Abstract\end{center}
+    $abstract$
+  \end{minipage}
+\end{titlepage}
+
+\setcounter{page}{2}
+\tableofcontents
+\clearpage
+
+$body$
+\end{document}

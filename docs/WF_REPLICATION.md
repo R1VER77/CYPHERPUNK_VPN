@@ -322,10 +322,11 @@ metadata audit passed. Aggregate record:
 
 What changed, against the 28 November run on `19ee755`:
 
-- **The residual upstream signal is gone.** Upstream-only accuracy fell from `10.4%` to
+- **The tested classifier detected no residual upstream signal in this run.** Upstream-only accuracy fell from `10.4%` to
   `5.0%` on `relay30` and from `12.9%` to `5.8%` on `relay5`, against a chance floor of
-  `5.0%`. Every one of the nine primary views now has a Holm-corrected p-value of
-  `1.000`, and every 95% round-bootstrap upper bound is within the `chance + 5` points
+  `5.0%`. Holm adjustment covered nine primary views. The six defended views had
+  adjusted p-values of `1.000`, and the three controls had adjusted values of `0.009`.
+  Every defended 95% round-bootstrap upper bound is within the `chance + 5` point
   ceiling. For both arms `classifier_upper_bounds` and `no_unresolved_corrected_signal`
   pass for the first time.
 - The positive control still works (`99.2%` both directions, `96.3%` upstream), so the
@@ -342,9 +343,8 @@ What changed, against the 28 November run on `19ee755`:
   `relay5` additionally still fails `all_sampled_protection_valid` on the same 2 of 240
   windows as on 28 November.
 
-Attribution is narrower than the result looks. The five `545c42e` changes were applied
-together, so this run shows that the set of them removes the upstream signal; it does not
-apportion the effect between them. The `SlotJitter` mechanism argument (a ~61 us
+The five `545c42e` changes were applied together. This run estimates their combined
+effect under the tested conditions. The `SlotJitter` mechanism argument (a ~61 us
 inter-arrival standard deviation dominating 4-16 us `fq` softirq jitter) is consistent
 with the outcome but was not isolated, and the softirq hypothesis was framed around a
 browser sharing client CPU cores while both runs used a dedicated host.
