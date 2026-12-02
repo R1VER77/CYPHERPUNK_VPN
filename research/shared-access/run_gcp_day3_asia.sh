@@ -72,16 +72,30 @@ rm -f "$TARBALL"
 # skipped silently, so the upload never happened and the remote mix_lab ran against an
 # empty /kp/bin mount: a "qualification" without the intended binaries. Fail loudly.
 KP_BIN_LOCAL="${KP_BIN_LOCAL:-}"
-if [ -n "$KP_BIN_LOCAL" ]; then
-  if [ ! -x "$KP_BIN_LOCAL/kpclientd" ]; then
-    echo "KP_BIN_LOCAL=$KP_BIN_LOCAL holds no executable kpclientd." >&2
-    echo "Point it at a directory with prebuilt Katzenpost binaries, or unset it to build from source on the VM." >&2
-    exit 2
-  fi
-  tar -C "$KP_BIN_LOCAL" -czf /tmp/kp-bin.tar.gz .
-  "$GCLOUD" compute scp /tmp/kp-bin.tar.gz "$VM:/tmp/kp-bin.tar.gz" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
-  rm -f /tmp/kp-bin.tar.gz
+if [ -z "$KP_BIN_LOCAL" ]; then
+  # Building Katzenpost on the trial VM does not currently work: the sqisign cgo
+  # dependency ships a static library carrying an LLVM LTO section that the Go linker
+  # refuses ("disallowed LTO section .llvmbc in #cgo LDFLAGS"), observed on
+  # 2026-11-30. Refusing here costs nothing; letting it through cost one VM, one
+  # teardown and the whole date-gated slot.
+  echo "KP_BIN_LOCAL is unset, and building Katzenpost on the VM is currently broken" >&2
+  echo "(sqisign ships a static library with an LLVM LTO section the Go linker refuses)." >&2
+  echo "Set KP_BIN_LOCAL to a directory holding the pinned programs; verify it first with:" >&2
+  echo "  .venv/bin/python tools/verify_katzenpost_bin.py DIR" >&2
+  exit 2
 fi
+if [ ! -x "$KP_BIN_LOCAL/kpclientd" ]; then
+  echo "KP_BIN_LOCAL=$KP_BIN_LOCAL holds no executable kpclientd." >&2
+  exit 2
+fi
+# A trial is only evidence about the pinned release if it ran the pinned programs, and
+# nothing checked that: KP_BIN_LOCAL could point anywhere.
+echo "=== Verifying $KP_BIN_LOCAL against the pinned hashes in third_party/SOURCES.json ==="
+"$ROOT/.venv/bin/python" "$ROOT/tools/verify_katzenpost_bin.py" "$KP_BIN_LOCAL" \
+  --json "$ROOT/docs/evidence/KATZENPOST_BIN_VERIFIED_20261130.json"
+tar -C "$KP_BIN_LOCAL" -czf /tmp/kp-bin.tar.gz .
+"$GCLOUD" compute scp /tmp/kp-bin.tar.gz "$VM:/tmp/kp-bin.tar.gz" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap
+rm -f /tmp/kp-bin.tar.gz
 
 cat > /tmp/remote_run_asia.sh <<'RUNEOF'
 #!/usr/bin/env bash
@@ -124,8 +138,10 @@ tar -xzf /tmp/cpvpn-src.tar.gz -C /tmp/repo
 if [ -f /tmp/kp-bin.tar.gz ]; then
   tar -xzf /tmp/kp-bin.tar.gz -C /tmp/kp-bin
 else
-  cd /tmp/repo && bash third_party/katzenpost/build.sh /tmp/kp-bin
+  echo no kp-bin.tar.gz was uploaded, refusing to build on the VM >&2
+  exit 2
 fi
+test -x /tmp/kp-bin/kpclientd || { echo uploaded archive has no kpclientd >&2; exit 2; }
 cd /tmp/repo
 sudo docker build -t cpvpn-mixlab:2 -f tools/mix_lab.Dockerfile tools
 chmod +x /tmp/remote_run_asia.sh
