@@ -432,9 +432,66 @@ def carrier_health(state):
     try:
         log = (runtime_dir(state / "client", create=False) / "core.lab.log").read_text(errors="replace")
         out["client_reconnects"] = log.count('"reconnecting"')
+        out.update(reconnect_windows(log))
     except (OSError, RuntimeError):
         pass
     return out
+
+
+def reconnect_windows(log):
+    """Each rotation's blackout: from `reconnecting` to the `tunnel_ready` that replaced it.
+
+    Counting reconnects says a rotation happened; it does not say whether a page load
+    that failed was in flight across one, nor for how long the TUN had no carrier. The
+    client is break-before-make - `client_once` tears the whole chain down before the
+    loop builds a replacement - so this window is the interval in which established
+    flows are lost. Lines without `at_ms` come from a build before the timestamps
+    existed and are counted but not timed, so an old log reads as unknown rather than
+    as zero.
+    """
+    events = []
+    for line in log.splitlines():
+        line = line.strip()
+        if not line.startswith("{") or '"event"' not in line:
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if doc.get("event") in ("reconnecting", "tunnel_ready"):
+            events.append(doc)
+    windows = []
+    untimed = 0
+    pending = None
+    for doc in events:
+        if doc["event"] == "reconnecting":
+            if doc.get("at_ms") is None:
+                untimed += 1
+                pending = None
+            else:
+                pending = doc
+        elif pending is not None:
+            if doc.get("at_ms") is None:
+                untimed += 1
+            else:
+                windows.append(
+                    dict(
+                        reason=pending.get("reason"),
+                        session_ms=pending.get("session_ms"),
+                        down_ms=doc["at_ms"] - pending["at_ms"],
+                        resumed_at_ms=doc["at_ms"],
+                    )
+                )
+            pending = None
+    result = {"reconnect_windows": windows, "reconnect_windows_untimed": untimed}
+    # A rotation still open at the end of the log never came back: that is a different
+    # and worse fact than a long window, so it is reported separately.
+    result["reconnect_never_resumed"] = 1 if pending is not None else 0
+    if windows:
+        downs = sorted(w["down_ms"] for w in windows)
+        result["carrier_down_ms_max"] = downs[-1]
+        result["carrier_down_ms_total"] = sum(downs)
+    return result
 
 
 def main():

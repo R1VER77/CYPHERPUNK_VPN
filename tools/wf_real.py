@@ -407,6 +407,19 @@ def worker(a):
                         (out / f"{role}.{f.name}").write_bytes(f.read_bytes()[-2_000_000:])
                 except (OSError, RuntimeError):
                     pass
+            # Each session rotation's blackout window, next to the capture. The client is
+            # break-before-make, so this is the interval in which established flows are
+            # lost; pairing it against a load's own start and end is what decides whether
+            # a failed load sat on a rotation or on something else. Counting reconnects
+            # could not answer that, which is why the 2026-11-29 analysis had to reason
+            # from clustering instead of from timing.
+            try:
+                from throughput_bench import reconnect_windows
+
+                log = (out / "client.core.lab.log").read_text(errors="replace")
+                (out / "rotation.json").write_text(json.dumps(reconnect_windows(log), indent=1) + "\n")
+            except (OSError, ValueError, ImportError):
+                pass
         for p in reversed(procs):
             if p.poll() is None:
                 p.send_signal(signal.SIGTERM)

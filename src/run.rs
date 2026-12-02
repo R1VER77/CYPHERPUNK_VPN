@@ -429,7 +429,10 @@ async fn tunnel(
     let cell = cell_size(tls::layer_payload(c.mtu, c.layers, c.layers - 1) as usize);
     let deadline = sleep(life.min(Duration::from_secs(c.session_seconds)));
     tokio::pin!(deadline);
-    println!("{{\"event\":\"tunnel_ready\",\"kx\":\"X25519MLKEM768\",\"cipher\":\"AES_256_GCM\"}}");
+    println!(
+        "{}",
+        serde_json::json!({"event":"tunnel_ready","kx":"X25519MLKEM768","cipher":"AES_256_GCM","at_ms":unix_millis()})
+    );
     loop {
         tokio::select! {
             _=&mut deadline=>break,
@@ -508,7 +511,10 @@ async fn mesh_tunnel(
     let cell = cell_size(tls::layer_payload(c.mtu, c.layers, c.layers - 1) as usize);
     let deadline = sleep(life.min(Duration::from_secs(c.session_seconds)));
     tokio::pin!(deadline);
-    println!("{{\"event\":\"tunnel_ready\",\"kx\":\"X25519MLKEM768\",\"cipher\":\"AES_256_GCM\"}}");
+    println!(
+        "{}",
+        serde_json::json!({"event":"tunnel_ready","kx":"X25519MLKEM768","cipher":"AES_256_GCM","at_ms":unix_millis()})
+    );
     let result = loop {
         tokio::select! {
             _=&mut deadline=>break Ok(()),
@@ -868,14 +874,41 @@ pub async fn client_once(
     result
 }
 
+/// Milliseconds since the Unix epoch, for correlating rotation events with a page load.
+///
+/// Rotation events used to carry no time at all, so `w0/client.core.lab.log` could show
+/// that two reconnects happened in a round without showing whether either one overlapped
+/// a failing page load, or how long the TUN had no carrier across it. Both questions are
+/// answered by subtracting two of these. A clock step makes a window look wrong rather
+/// than making one up, so this is reported, never used for a decision.
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Run the client: build every nested layer to the exit, bridge the TUN, reconnect with backoff.
 pub async fn client(c: &Config, fds: &BTreeMap<String, i32>, tun_fd: Option<i32>) -> Result<()> {
     let mut backoff = 1;
     loop {
         let start = Instant::now();
         let res = client_once(c, fds, tun_fd).await;
-        println!("{{\"event\":\"reconnecting\"}}");
-        if res.is_ok() && start.elapsed() > Duration::from_secs(10) {
+        // `scheduled` is a session-lifetime rotation that ended cleanly; `error` is a
+        // failure. They cost in-flight flows the same amount today - the whole chain is
+        // torn down before a replacement is built - and telling them apart in the log is
+        // what shows which of the two a lost page load sat on.
+        let scheduled = res.is_ok() && start.elapsed() > Duration::from_secs(10);
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "reconnecting",
+                "at_ms": unix_millis(),
+                "reason": if scheduled { "scheduled" } else { "error" },
+                "session_ms": start.elapsed().as_millis() as u64,
+            })
+        );
+        if scheduled {
             // Scheduled session-key rotation: reconnect immediately without a 1 s blackout
             // that would drop in-flight DNS queries and TCP handshakes.
             backoff = 1;
@@ -893,6 +926,29 @@ pub async fn client(c: &Config, fds: &BTreeMap<String, i32>, tun_fd: Option<i32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_events_carry_a_wall_clock_time_the_harness_can_subtract() {
+        // `unix_millis` is only ever reported, never used for a decision, so the test
+        // that matters is that it is a plausible wall-clock reading in milliseconds and
+        // that it moves forward. A rotation window is the difference of two of these,
+        // and both were previously absent from the log entirely.
+        let a = unix_millis();
+        assert!(
+            a > 1_700_000_000_000,
+            "not a millisecond epoch reading: {a}"
+        );
+        assert!(
+            a < 4_000_000_000_000,
+            "not a millisecond epoch reading: {a}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(
+            unix_millis() >= a,
+            "time went backwards across two readings"
+        );
+    }
+
     #[test]
     fn constant_cells_round_trip_and_hide_size() {
         // Two different payloads become the same wire size, and each recovers exactly.

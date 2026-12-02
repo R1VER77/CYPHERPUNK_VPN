@@ -161,6 +161,53 @@ class CarrierHealthTests(unittest.TestCase):
         self.assertEqual(h["client"]["received"], 400)
         self.assertEqual(h["client_reconnects"], 2)
         self.assertNotIn("exit", h)
+        # A log from a build before the rotation timestamps existed is counted but not
+        # timed: unknown, not zero.
+        self.assertEqual(h["reconnect_windows"], [])
+        self.assertEqual(h["reconnect_windows_untimed"], 2)
+        self.assertNotIn("carrier_down_ms_max", h)
+
+    def test_each_rotation_reports_how_long_the_carrier_was_down(self):
+        """The blackout window, not the reconnect count, is what a lost page load sits on."""
+        from throughput_bench import reconnect_windows
+
+        log = "\n".join(
+            [
+                json.dumps({"event": "tunnel_ready", "at_ms": 1_000}),
+                json.dumps({"event": "reconnecting", "at_ms": 301_000, "reason": "scheduled", "session_ms": 300_000}),
+                json.dumps({"event": "tunnel_ready", "at_ms": 301_450}),
+                "not json at all",
+                json.dumps({"event": "layer_authenticated", "layer": 1}),
+                json.dumps({"event": "reconnecting", "at_ms": 601_500, "reason": "error", "session_ms": 300_050}),
+                json.dumps({"event": "tunnel_ready", "at_ms": 603_900}),
+            ]
+        )
+        got = reconnect_windows(log)
+        self.assertEqual(
+            got["reconnect_windows"],
+            [
+                dict(reason="scheduled", session_ms=300_000, down_ms=450, resumed_at_ms=301_450),
+                dict(reason="error", session_ms=300_050, down_ms=2_400, resumed_at_ms=603_900),
+            ],
+        )
+        self.assertEqual(got["carrier_down_ms_max"], 2_400)
+        self.assertEqual(got["carrier_down_ms_total"], 2_850)
+        self.assertEqual(got["reconnect_windows_untimed"], 0)
+        self.assertEqual(got["reconnect_never_resumed"], 0)
+
+    def test_a_rotation_that_never_came_back_is_not_a_zero_length_window(self):
+        from throughput_bench import reconnect_windows
+
+        log = "\n".join(
+            [
+                json.dumps({"event": "tunnel_ready", "at_ms": 10}),
+                json.dumps({"event": "reconnecting", "at_ms": 500, "reason": "error", "session_ms": 490}),
+            ]
+        )
+        got = reconnect_windows(log)
+        self.assertEqual(got["reconnect_windows"], [])
+        self.assertEqual(got["reconnect_never_resumed"], 1)
+        self.assertNotIn("carrier_down_ms_max", got)
 
 
 if __name__ == "__main__":
