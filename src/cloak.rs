@@ -621,6 +621,15 @@ impl ClockTrace {
         Some(serde_json::json!({
             "fed": t.fed,
             "decoys": t.decoys,
+            // Of the slots the clock fed, the share that carried no payload. On a
+            // constant-rate carrier this is goodput that is gone for good: the slot left
+            // on time with a decoy in it, and nothing can be sent in its place later. It
+            // is therefore the direct measure of what a saturating transfer failed to
+            // claim, and the figure to judge any inner-transport tuning by.
+            // `fed == 0` is possible when only a late or unslotted packet was recorded,
+            // and NaN is not representable in JSON, so that case reports null.
+            "decoy_ratio": (t.fed > 0)
+                .then(|| (t.decoys as f64 / t.fed as f64 * 1e4).round() / 1e4),
             "skipped": t.skipped,
             "late": t.late,
             "late_max_us": t.late_max_us,
@@ -1048,28 +1057,36 @@ pub async fn serve_tcp_clocked(
                             }
                         }
                     });
-                    let mut tick =
-                        tokio::time::interval(Duration::from_nanos(cl.step_ns().max(100_000)));
+                    let (period, cells) = tcp_cell_pacing(cl.step_ns());
+                    let mut tick = tokio::time::interval(period);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let decoy_cell = [0u8; TCP_CELL_LEN];
-                    loop {
+                    'pace: loop {
                         tick.tick().await;
-                        let cell = match qrx.try_recv() {
-                            Ok(d) => match pack_cell(&d) {
-                                Ok(c) => c,
-                                Err(_) => {
-                                    add(&stats_down.dropped);
-                                    decoy_cell
-                                }
-                            },
-                            Err(mpsc::error::TryRecvError::Empty) => decoy_cell,
-                            Err(mpsc::error::TryRecvError::Disconnected) => break,
-                        };
-                        if writer.write_all(&cell).await.is_ok() {
-                            add(&stats_down.sent);
-                        } else {
-                            add(&stats_down.dropped);
-                            break;
+                        let now = monotonic_ns();
+                        for _ in 0..cells {
+                            let (cell, real) = match qrx.try_recv() {
+                                Ok(d) => match pack_cell(&d) {
+                                    Ok(c) => (c, true),
+                                    Err(_) => {
+                                        add(&stats_down.dropped);
+                                        (decoy_cell, false)
+                                    }
+                                },
+                                Err(mpsc::error::TryRecvError::Empty) => (decoy_cell, false),
+                                Err(mpsc::error::TryRecvError::Disconnected) => break 'pace,
+                            };
+                            stats_down.clock.record(now, |b| {
+                                b.fed += 1;
+                                b.decoys += u64::from(!real);
+                            });
+                            if writer.write_all(&cell).await.is_err() {
+                                add(&stats_down.dropped);
+                                break 'pace;
+                            }
+                            if real {
+                                add(&stats_down.sent);
+                            }
                         }
                     }
                     reader_task.abort();
@@ -1452,6 +1469,29 @@ const WIRE_CLOCK_QUEUE_SECONDS: f64 = 0.15;
 
 fn wire_clock_queue_cap(packets_per_second: f64) -> usize {
     ((packets_per_second * WIRE_CLOCK_QUEUE_SECONDS).ceil() as usize).max(64)
+}
+
+/// The shortest tick the TCP carrier's `tokio::time::interval` is asked to keep. Tokio's
+/// timer resolves to about 1 ms and an idle runtime wakes later than a busy one, so a tick
+/// near that resolution makes the emitted rate depend on load — the same effect
+/// [`crate::daita::RateClass::clock_us`] documents, and a load-dependent rate is exactly
+/// what a constant-rate carrier must not have.
+const TCP_TICK_FLOOR_NS: u64 = 100_000;
+
+/// How the TCP carrier paces one cell grid: a tick it can actually keep, and how many
+/// cells leave per tick, so that `cells / tick` is the signed rate of the class.
+///
+/// A tick shorter than [`TCP_TICK_FLOOR_NS`] is not asked for; the cells that would have
+/// left in those ticks leave together instead, which is the trade
+/// [`crate::daita::RateClass`] already makes deliberately ("faster classes send more slots
+/// per tick instead"). Before this existed the step was simply clamped to the floor, which
+/// silently paced the `line` class at 10_000 cells/s against the 16_800 its chain signed —
+/// a 40% shortfall, and an emitted rate that did not match the signed class.
+fn tcp_cell_pacing(step_ns: u64) -> (Duration, u32) {
+    let step = step_ns.max(1);
+    // ceil(floor / step): the number of steps that fit in one tick the timer can keep.
+    let cells = TCP_TICK_FLOOR_NS.div_ceil(step).max(1);
+    (Duration::from_nanos(step * cells), cells as u32)
 }
 
 fn wire_clock_wake_interval(lookahead: Duration) -> Duration {
@@ -1971,7 +2011,9 @@ async fn tcp_session(
     wireguard: SocketAddr,
     current: &Mutex<Option<ClientSink>>,
     held: &Mutex<Held>,
-    stats: &Stats,
+    // An `Arc` rather than a plain reference: the paced uplink task owns a handle so it
+    // can record what its cell grid did (`fed` / `decoys`) on the shared clock trace.
+    stats: &Arc<Stats>,
     clock: Option<WireClock>,
     window: Duration,
 ) -> Result<()> {
@@ -2016,25 +2058,34 @@ async fn tcp_session(
     add(&stats.sessions);
     add(&stats.tcp_sessions);
     let (mut reader, mut writer) = tokio::io::split(tls);
+    let stats_up = stats.clone();
     let uplink = tokio::spawn(async move {
         if let Some(cl) = clock {
             // Constant-rate TCP cell pacing: emit one fixed TCP_CELL_LEN cell per tick
             // (a queued real datagram or a zero-length decoy cell discarded by serve_tcp).
-            let mut tick = tokio::time::interval(Duration::from_nanos(cl.step_ns().max(100_000)));
+            let (period, cells) = tcp_cell_pacing(cl.step_ns());
+            let mut tick = tokio::time::interval(period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let decoy_cell = [0u8; TCP_CELL_LEN];
-            loop {
+            'pace: loop {
                 tick.tick().await;
-                let cell = match rx.try_recv() {
-                    Ok(d) => match pack_cell(&d) {
-                        Ok(c) => c,
-                        Err(_) => decoy_cell,
-                    },
-                    Err(mpsc::error::TryRecvError::Empty) => decoy_cell,
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                };
-                if writer.write_all(&cell).await.is_err() {
-                    break;
+                let now = monotonic_ns();
+                for _ in 0..cells {
+                    let (cell, real) = match rx.try_recv() {
+                        Ok(d) => match pack_cell(&d) {
+                            Ok(c) => (c, true),
+                            Err(_) => (decoy_cell, false),
+                        },
+                        Err(mpsc::error::TryRecvError::Empty) => (decoy_cell, false),
+                        Err(mpsc::error::TryRecvError::Disconnected) => break 'pace,
+                    };
+                    stats_up.clock.record(now, |b| {
+                        b.fed += 1;
+                        b.decoys += u64::from(!real);
+                    });
+                    if writer.write_all(&cell).await.is_err() {
+                        break 'pace;
+                    }
                 }
             }
         } else {
@@ -3215,7 +3266,7 @@ mod tests {
         held.lock()
             .unwrap()
             .push(Bytes::from_static(b"must-not-leak"));
-        let stats = Stats::default();
+        let stats = Arc::new(Stats::default());
         let result = session(&c, &key, &udp, wireguard, &current, &held, None, &stats).await;
         assert!(result.is_err());
         assert!(!stats.connected.load(Ordering::Relaxed));
@@ -3327,7 +3378,7 @@ mod tests {
         held.lock()
             .unwrap()
             .push(Bytes::from_static(b"must-not-leak"));
-        let stats = Stats::default();
+        let stats = Arc::new(Stats::default());
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             tcp_session(
@@ -3413,7 +3464,7 @@ mod tests {
         held.lock()
             .unwrap()
             .push(Bytes::from_static(b"must-not-leak"));
-        let stats = Stats::default();
+        let stats = Arc::new(Stats::default());
         assert!(
             session(
                 &second,
@@ -3489,6 +3540,121 @@ mod tests {
             (45.0..=75.0).contains(&std_us),
             "expected ~61 us IAT std to mask 4-16 us softirq jitter, got {std_us:.1} us"
         );
+    }
+
+    /// Every rate class must leave the TCP carrier at the rate its chain signed. Before
+    /// `tcp_cell_pacing` the step was clamped to the tick floor, which paced the `line`
+    /// class at 10_000 cells/s against the 16_800 it asked for: a 40% shortfall, and an
+    /// emitted rate that silently disagreed with the signed class.
+    #[test]
+    fn the_tcp_carrier_paces_every_class_at_the_rate_its_chain_signed() {
+        for class in crate::daita::RateClass::ALL {
+            let pps = class.packets_per_second() * WIRE_CLOCK_HEADROOM;
+            let clock = WireClock {
+                packets_per_second: pps,
+                lookahead: Duration::from_millis(30),
+            };
+            let (period, cells) = tcp_cell_pacing(clock.step_ns());
+
+            // The tick is one the timer can actually keep.
+            assert!(
+                period.as_nanos() as u64 >= TCP_TICK_FLOOR_NS,
+                "{}: tick {:?} is under the floor",
+                class.name(),
+                period
+            );
+            assert!(cells >= 1, "{}: no cells per tick", class.name());
+
+            // And `cells / period` is the signed rate. The only loss is the integer
+            // nanosecond of `step_ns`, so a tenth of a percent is ample.
+            let emitted = cells as f64 * 1e9 / period.as_nanos() as f64;
+            assert!(
+                (emitted - pps).abs() / pps < 1e-3,
+                "{}: paced {emitted:.1} cells/s against the signed {pps:.1}",
+                class.name()
+            );
+        }
+    }
+
+    /// The specific regression: `line` is the one class whose step is under the tick floor,
+    /// so it is the only one the old `max(100_000)` clamp touched. Pin both the shortfall
+    /// it used to take and the burst the fix trades for it, so neither changes unnoticed.
+    #[test]
+    fn the_line_class_is_the_one_the_old_tick_floor_clipped() {
+        let pps = crate::daita::RateClass::Line.packets_per_second() * WIRE_CLOCK_HEADROOM;
+        let clock = WireClock {
+            packets_per_second: pps,
+            lookahead: Duration::from_millis(30),
+        };
+        let step = clock.step_ns();
+        assert!(
+            step < TCP_TICK_FLOOR_NS,
+            "line's step {step} ns should be the case the floor binds on"
+        );
+
+        // What the old clamp delivered, and what it should have.
+        let clamped = 1e9 / TCP_TICK_FLOOR_NS as f64;
+        assert!(
+            clamped < pps * 0.65,
+            "the old clamp should have been a big shortfall: {clamped:.0} vs {pps:.0}"
+        );
+
+        // Two cells per ~119 us tick carries the full rate.
+        let (period, cells) = tcp_cell_pacing(step);
+        assert_eq!(cells, 2, "line needs two cells per tick");
+        assert!((100_000..130_000).contains(&(period.as_nanos() as u64)));
+
+        // No other class pays a burst.
+        for class in crate::daita::RateClass::ALL {
+            if class == crate::daita::RateClass::Line {
+                continue;
+            }
+            let c = WireClock {
+                packets_per_second: class.packets_per_second() * WIRE_CLOCK_HEADROOM,
+                lookahead: Duration::from_millis(30),
+            };
+            assert_eq!(
+                tcp_cell_pacing(c.step_ns()).1,
+                1,
+                "{} should still be one cell per tick",
+                class.name()
+            );
+        }
+    }
+
+    /// A degenerate step must not divide by zero or ask for a zero-length tick.
+    #[test]
+    fn tcp_cell_pacing_survives_a_degenerate_step() {
+        for step in [0u64, 1, TCP_TICK_FLOOR_NS - 1, TCP_TICK_FLOOR_NS] {
+            let (period, cells) = tcp_cell_pacing(step);
+            assert!(period.as_nanos() > 0 && cells >= 1, "step {step}");
+            assert!(period.as_nanos() as u64 >= TCP_TICK_FLOOR_NS, "step {step}");
+        }
+    }
+
+    /// `decoy_ratio` is the share of fed slots that carried no payload. On a constant-rate
+    /// carrier that is goodput lost for good, so it is reported alongside the raw counts.
+    #[test]
+    fn the_clock_reports_the_share_of_slots_that_carried_no_payload() {
+        let t = ClockTrace::default();
+        // Three of four slots fed a decoy.
+        for real in [true, false, false, false] {
+            t.record(5_000_000_000, |b| {
+                b.fed += 1;
+                b.decoys += u64::from(!real);
+            });
+        }
+        let j = t.json().expect("the clock ran");
+        assert_eq!(j["fed"], 4);
+        assert_eq!(j["decoys"], 3);
+        assert_eq!(j["decoy_ratio"], 0.75);
+
+        // A trace with no fed slot reports null rather than a NaN that cannot be encoded.
+        let empty = ClockTrace::default();
+        empty.record(1_000_000_000, |b| b.unslotted += 1);
+        let j = empty.json().expect("the clock ran");
+        assert_eq!(j["fed"], 0);
+        assert!(j["decoy_ratio"].is_null(), "no fed slots means no ratio");
     }
 
     #[test]
@@ -3608,7 +3774,7 @@ mod tests {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let current = Mutex::new(None);
         let held = Mutex::new(Held::default());
-        let stats = Stats::default();
+        let stats = Arc::new(Stats::default());
         let clock = WireClock {
             packets_per_second: 50.0,
             lookahead: Duration::from_millis(20),

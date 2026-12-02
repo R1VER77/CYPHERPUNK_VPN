@@ -16,6 +16,27 @@ measured figure in the docs names the version it was measured on.
   [the lattice risk review](docs/PQ_LATTICE_RISK_20261201.md) and
   [D022](docs/DECISIONS.md). A second, code-based family is being added above QUIC, because
   rustls offers no SafeCurves ML-KEM-1024 hybrid and no external-PSK API.
+- **The TCP carrier now paces the `line` class at the rate its chain signed.** The
+  TCP/TLS fallback's cell clock clamped its tick to a 100 us floor, because Tokio's timer
+  resolves near 1 ms and a tick at that resolution makes the emitted rate depend on load.
+  The clamp was applied to the step rather than the grid, so the `line` class -- the only
+  class whose step (about 60 us) falls under the floor -- was paced at 10,000 cells/s
+  against the 16,800 its chain signed: a 40% shortfall, and an emitted rate that silently
+  disagreed with the signed class. The fix keeps a tick the timer can hold and sends the
+  cells that belong to it together, which is the trade the DAITA rate classes already make
+  deliberately ("faster classes send more slots per tick instead"), so the mean rate is now
+  exact for every class. Reached only an explicit opt-in: a wire clock refuses the TCP
+  fallback by default. Nothing had tested the floor; four tests now pin it.
+- **The wire clock reports the share of slots that carried no payload** (`decoy_ratio`,
+  beside the existing `fed` and `decoys`), and the TCP carrier records those counts at all
+  -- it previously recorded none, and counted decoy cells as datagrams sent, which the QUIC
+  carrier does not. On a constant-rate link a slot that leaves with a decoy in it is
+  goodput gone for good, nothing can be sent in its place later, so this ratio is the
+  direct measure of what a saturating transfer failed to claim. It is the figure to judge
+  inner-transport tuning by: the NewReno-to-BBR change measured in
+  [RATE_CLASSES_v0_10_1.json](docs/evidence/RATE_CLASSES_v0_10_1.json) moved cold 3-hop
+  `line` from 87.75 to 116.81 Mbit/s without touching the clock, and work inside the pacing
+  envelope carries no privacy cost because it cannot change what leaves the hop.
 - **A second post-quantum family on the paced link.** Link v3 adds a code-based HQC-256
   leg beside ML-KEM-1024, so the two post-quantum halves rest on unrelated hard problems
   and a break of structured lattices leaves one standing. It needed no wire break: the
