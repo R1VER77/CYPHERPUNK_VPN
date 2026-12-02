@@ -1,0 +1,140 @@
+{
+ "schema": 1,
+ "date_utc": "2026-11-30",
+ "host": "local lab in user+net namespaces (tools/failover_lab.py --key-rotation), 2-hop chain",
+ "source_commit": "c2d8884",
+ "question": "Does an established TCP connection survive a same-exit session rotation? The 2026-11-29 replication inferred that it does not, and proposed make-before-break rotation on that basis.",
+ "method": "One TCP connection held open through the chain for 150 s, echoing a counter every 250 ms, while sessions rotate every 30 s with the exit pinned (exit-rotation window set to an hour, so every rotation is key renewal and the inner address never changes). A second prober reopens a connection every 250 ms to confirm the exit does not move.",
+ "runs": {
+  "unclocked_standard": {
+   "rate_class": "standard",
+   "wire_clock_running": null,
+   "wire_clock": null,
+   "session_seconds": 30,
+   "client_rotations": 7,
+   "same_exit_throughout": true,
+   "exits_used": [
+    "exit2"
+   ],
+   "held_connection": {
+    "rounds_completed": 575,
+    "seconds_survived": 150.0,
+    "broke": false,
+    "broke_at_seconds": null,
+    "broke_after_rounds": null,
+    "error": null
+   },
+   "survived_a_rotation": true,
+   "probe": {
+    "rounds_completed": 575,
+    "span_seconds": 150.0,
+    "median_gap_seconds": 0.25,
+    "stalls_over_1s": [
+     {
+      "seconds": 1.931,
+      "at_seconds": 56.9
+     },
+     {
+      "seconds": 1.231,
+      "at_seconds": 77.4
+     },
+     {
+      "seconds": 1.219,
+      "at_seconds": 15.0
+     },
+     {
+      "seconds": 1.182,
+      "at_seconds": 46.2
+     },
+     {
+      "seconds": 1.16,
+      "at_seconds": 139.8
+     },
+     {
+      "seconds": 1.159,
+      "at_seconds": 108.6
+     }
+    ],
+    "max_stall_seconds": 1.931
+   },
+   "wire_clock_note": "Not recorded: this run predates the lab reading the clock's own status. CPVPN_WIRE_CLOCK_PPS was not set and the rate class was 'standard', so the clock was off, but that is an argument from the invocation rather than from the client's report. The clocked run below is the one with verified clock state."
+  },
+  "clocked_fast_4000pps": {
+   "rate_class": "fast",
+   "wire_clock_running": true,
+   "wire_clock": {
+    "decoys": 17284,
+    "fed": 276446,
+    "late": 0,
+    "late_max_us": 0,
+    "skipped": 0,
+    "slot_queue_max": 51,
+    "trace_columns": [
+     "at_100ms",
+     "fed",
+     "decoys",
+     "skipped",
+     "late",
+     "late_max_us",
+     "unslotted"
+    ],
+    "unslotted": 15
+   },
+   "session_seconds": 30,
+   "client_rotations": 7,
+   "same_exit_throughout": true,
+   "exits_used": [
+    "exit2"
+   ],
+   "held_connection": {
+    "rounds_completed": 577,
+    "seconds_survived": 149.9,
+    "broke": false,
+    "broke_at_seconds": null,
+    "broke_after_rounds": null,
+    "error": null
+   },
+   "survived_a_rotation": true,
+   "probe": {
+    "rounds_completed": 577,
+    "span_seconds": 149.9,
+    "median_gap_seconds": 0.25,
+    "stalls_over_1s": [
+     {
+      "seconds": 1.814,
+      "at_seconds": 56.7
+     },
+     {
+      "seconds": 1.138,
+      "at_seconds": 108.1
+     },
+     {
+      "seconds": 1.135,
+      "at_seconds": 139.3
+     },
+     {
+      "seconds": 1.132,
+      "at_seconds": 45.8
+     },
+     {
+      "seconds": 1.086,
+      "at_seconds": 77.0
+     },
+     {
+      "seconds": 1.016,
+      "at_seconds": 14.8
+     }
+    ],
+    "max_stall_seconds": 1.814
+   },
+   "wire_clock_note": "Verified from the client's own cloak-status.json, not from the environment variable."
+  }
+ },
+ "finding": "Refuted. The connection survived every rotation in both configurations. A rotation costs an established flow a stall of about 1.0-1.9 s, not the flow. A stall that size cannot exhaust the harness's 30 s page-load budget, so session replacement does not explain the 13 lost loads of 2026-11-29 and make-before-break rotation is not the fix for them.",
+ "limitations": [
+  "The lab chain is 2 hops; relay30 is 3, so a rebuild there costs more than 1.81 s. The third hop would have to make the stall roughly 15x worse to exhaust a 30 s budget.",
+  "No browser: the probe is a single connection, not a page's many parallel sockets.",
+  "The lab does not install the fq qdisc the WF harness uses, so the clock's departure times are not enforced by the qdisc here; the clock itself reported late: 0 and skipped: 0.",
+  "An exit change is excluded by construction and is not survivable: it moves the flow's public source address to a different host, so the destination resets it. That is correct behaviour."
+ ]
+}

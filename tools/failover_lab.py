@@ -61,10 +61,55 @@ def sniff():
             open(out,'w').write(json.dumps(sorted(seen)))
 threading.Thread(target=sniff,daemon=True).start()
 srv=socket.socket();srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);srv.bind(('0.0.0.0',5400));srv.listen(64)
+# A second port that echoes until the peer goes away, so one connection can be held open
+# across a session rotation. Port 5400 closes after one reply and can only ever show that
+# a *new* connection works again.
+def echo():
+    e=socket.socket();e.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);e.bind(('0.0.0.0',5401));e.listen(8)
+    while True:
+        c,_=e.accept()
+        threading.Thread(target=pump,args=(c,),daemon=True).start()
+def pump(c):
+    try:
+        while True:
+            b=c.recv(256)
+            if not b:break
+            c.sendall(b)
+    except OSError:pass
+    finally:
+        try:c.close()
+        except OSError:pass
+threading.Thread(target=echo,daemon=True).start()
 while True:
     c,a=srv.accept()
     try:c.sendall(a[0].encode())
     finally:c.close()
+"""
+
+# Inside the tunnel: ONE TCP connection, held for the whole phase, echoing a counter.
+# This is the case a page load is: sockets already established when a rotation lands.
+# The 250 ms prober above opens a fresh connection each time, so it can only show that
+# connectivity returns, never that an in-flight transfer survived.
+HOLD = r"""
+import json,socket,sys,time
+end=time.time()+float(sys.argv[1])
+try:
+    s=socket.create_connection(('203.0.113.2',5401),10.0);s.settimeout(5.0)
+except OSError as e:
+    print(json.dumps(dict(t=round(time.time(),3),seq=0,ok=False,error="connect: "+str(e)[:80])),flush=True)
+    raise SystemExit(0)
+n=0
+while time.time()<end:
+    t=time.time();n+=1
+    try:
+        s.sendall(b"%d\n"%n)
+        r=s.recv(256)
+        if not r:raise OSError("closed by peer")
+        print(json.dumps(dict(t=round(t,3),seq=n,ok=True)),flush=True)
+    except OSError as e:
+        print(json.dumps(dict(t=round(t,3),seq=n,ok=False,error=str(e)[:80])),flush=True)
+        break
+    time.sleep(max(0,0.25-(time.time()-t)))
 """
 # Inside the tunnel: every 250 ms, which exit does the destination see? One JSON line each.
 PROBE = r"""
@@ -81,12 +126,53 @@ while time.time()<end:
 """
 
 
+def wire_clock_state(state):
+    """Whether the client's wire clock is actually running, from its own cloak status.
+
+    Setting `CPVPN_WIRE_CLOCK_PPS` is not proof that the clock is on: it is ignored when
+    unparseable, and the carrier falls back when the transport cannot carry paced
+    departures. A measurement labelled "clocked" has to say which it was, or it is not
+    evidence about the clock. Read while the phase is up: the runtime directory is in RAM.
+    """
+    status = runtime_dir(state / "client", create=False) / "cloak-status.json"
+    try:
+        clock = json.loads(status.read_text()).get("clock")
+    except (OSError, ValueError, RuntimeError):
+        return dict(running=None, detail="cloak status unavailable")
+    if not clock:
+        return dict(running=False, detail="no clock in cloak status")
+    return dict(running=True, detail=clock)
+
+
+def client_rotations(state):
+    """How many session rotations the client logged, or 0 if its log is already gone.
+
+    The runtime directory lives in RAM and vanishes with the run's namespaces, so this
+    must be read while the phase is still up.
+    """
+    log = runtime_dir(state / "client", create=False) / "core.lab.log"
+    try:
+        return log.read_text(errors="replace").count('"reconnecting"')
+    except (OSError, RuntimeError):
+        return 0
+
+
 def main():
     """Build the lab, run failover (and optionally rotation), print the result."""
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--state", type=Path, required=True)
     p.add_argument("--rate", choices=list(RATE_CLASSES), default="standard")
-    p.add_argument("--rotate", action="store_true", help="also run the rotation phase")
+    p.add_argument("--rotate", action="store_true", help="also run the exit-rotation phase")
+    p.add_argument(
+        "--key-rotation",
+        action="store_true",
+        help="also hold one connection across same-exit session rotations (short sessions, no exit change)",
+    )
+    p.add_argument(
+        "--require-held-connection",
+        action="store_true",
+        help="with --key-rotation, fail unless one established connection outlived a same-exit rotation",
+    )
     p.add_argument("--json", type=Path, help="write the result here too")
     a = p.parse_args()
     os.umask(0o077)
@@ -104,7 +190,7 @@ def main():
         dns=dict(upstream="203.0.113.2:8530", server_name="dns.lab.internal"),
         standby=[("exit2", "198.51.100.6:4444")],
         rotate=(60, 90) if a.rotate else (3600, 3600),
-        rates=dict(session_seconds=30) if a.rotate else None,
+        rates=dict(session_seconds=30) if (a.rotate or a.key_rotation) else None,
     )
     tb.run("mount", "--make-rprivate", "/")
     tb.run("mount", "-t", "tmpfs", "-o", "size=64m", "tmpfs", "/run")
@@ -233,6 +319,60 @@ def main():
                 exits_used=sorted({EXITS.get(r["exit"], r["exit"]) for r in rows}),
                 changes=changes,
                 probes=len(rows),
+                client_rotations=client_rotations(state),
+            )
+        if a.key_rotation:
+            # Same exit for the whole phase (the rotation window is an hour), short
+            # sessions, and one connection held open across them.
+            #
+            # This is deliberately a separate phase from --rotate. An *exit* change moves
+            # the flow's public source address to a different host, so the destination
+            # resets it; no amount of client-side work can carry a TCP connection across
+            # that, and it is not a defect. A *session* rotation keeps the same exit and
+            # the same inner address, so an established flow has no reason to die - and in
+            # production this is the only kind that happens between exit rotations
+            # (the 2026-11-29 replication logged `next_hop index 0` throughout).
+            # Measuring them together, as the first version of this gate did, blames the
+            # data plane for behaviour that is correct.
+            hold_file = state / "probe-hold.jsonl"
+            exit_file = state / "probe-hold-exit.jsonl"
+            holder = app_proc([sys.executable, "-c", HOLD, "150"], hold_file)
+            watcher = app_proc([sys.executable, "-c", PROBE, "150"], exit_file)
+            time.sleep(5)
+            clock_state = wire_clock_state(state)
+            try:
+                holder.wait(timeout=240)
+            except subprocess.TimeoutExpired:
+                holder.terminate()
+            try:
+                watcher.wait(timeout=240)
+            except subprocess.TimeoutExpired:
+                watcher.terminate()
+            held = list(probes(hold_file))
+            ok_rows = [r for r in held if r.get("ok")]
+            broke = next((r for r in held if not r.get("ok")), None)
+            exits = {r["exit"] for r in probes(exit_file) if r.get("exit")}
+            rotations = client_rotations(state)
+            result["key_rotation"] = dict(
+                session_seconds=30,
+                client_rotations=rotations,
+                rate_class=a.rate,
+                wire_clock=clock_state,
+                exits_used=sorted(EXITS.get(e, e) for e in exits),
+                # If the exit moved, this phase did not isolate key renewal and its
+                # verdict means nothing; say so rather than reporting a pass or a fail.
+                same_exit_throughout=len(exits) == 1,
+                held_connection=dict(
+                    rounds_completed=len(ok_rows),
+                    seconds_survived=(round(ok_rows[-1]["t"] - held[0]["t"], 1) if ok_rows and held else 0.0),
+                    broke=broke is not None,
+                    broke_at_seconds=(round(broke["t"] - held[0]["t"], 1) if broke and held else None),
+                    broke_after_rounds=(broke["seq"] if broke else None),
+                    error=(broke.get("error") if broke else None),
+                ),
+                # The claim under test: one established connection outlived at least one
+                # same-exit session rotation.
+                survived_a_rotation=bool(len(exits) == 1 and rotations >= 1 and broke is None and len(ok_rows) > 1),
             )
         seen = json.loads(seen_file.read_text()) if seen_file.exists() else []
         result["leak"] = dict(
@@ -246,6 +386,36 @@ def main():
             raise SystemExit("the client's own address reached the destination: a leak")
         if not healed:
             raise SystemExit("traffic never recovered through the standby exit")
+        if a.require_held_connection:
+            if not a.key_rotation:
+                raise SystemExit("--require-held-connection needs --key-rotation")
+            phase = result["key_rotation"]
+            hc = phase["held_connection"]
+            if not phase["same_exit_throughout"]:
+                raise SystemExit(
+                    "the key-rotation phase saw more than one exit (%s), so it did not isolate "
+                    "session renewal and its verdict is meaningless; the exit-rotation window is "
+                    "supposed to be an hour in this phase" % ", ".join(phase["exits_used"])
+                )
+            if phase["client_rotations"] < 1:
+                raise SystemExit(
+                    "the key-rotation phase saw no session rotation at all, so a surviving "
+                    "connection would prove nothing"
+                )
+            if not phase["survived_a_rotation"]:
+                raise SystemExit(
+                    "an established connection did not outlive a same-exit session rotation: "
+                    "%d rotation(s), %d round(s) completed, broke after %ss (%s). The client is "
+                    "break-before-make: client_once tears the whole chain down before a replacement "
+                    "is built, so the exit's per-session state - and every flow pinned to it - is "
+                    "lost. Make-before-break rotation is what this gate is for."
+                    % (
+                        phase["client_rotations"],
+                        hc["rounds_completed"],
+                        hc["broke_at_seconds"],
+                        hc["error"],
+                    )
+                )
     finally:
         for role in ["client", "relay", "exit", "exit2"]:
             path = runtime_dir(state / role) / "status.json"

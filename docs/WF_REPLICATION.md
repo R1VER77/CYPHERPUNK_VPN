@@ -360,18 +360,60 @@ the attempt started, not what it fetched. Protection also held throughout: the 1
 samples of `protection.jsonl` show `protected` / `connected` with all evidence fresh for
 the whole 807-second round, so nothing leaked and the kill switch never tripped.
 
-Two separate mechanisms account for the losses, and only one of them is a defect.
+Two mechanisms were proposed. **The first has since been measured and refuted; only the
+second survives.**
 
-1. **Session replacement, in round 1.** Each defended round recorded exactly two
-   `reconnecting` events and the control recorded none. The session deadline is
-   `life.min(session_seconds)` with `session_seconds = 300` (`src/config.rs:660`, capped
-   to `1..=300` at `:198`), so a connected client re-establishes the whole chain roughly
-   every five minutes. Round 1's two failures fall at `+291.5 s` and `+635.3 s`, either
-   side of those deadlines, and its exit log shows three sessions with
-   `next_hop_lost: false` and `next_hop index 0` throughout - the exit never changed, so
-   this is session-key renewal, not exit rotation. Each reconnect re-authenticates both
-   layers and reaches `tunnel_ready` immediately, so the reconnect itself succeeds; what
-   dies is the page that was in flight.
+1. ~~**Session replacement, in round 1.**~~ **Refuted on 2026-11-30.** The observation
+   that prompted it is real: each defended round recorded exactly two `reconnecting`
+   events and the control recorded none, round 1's two failures fall at `+291.5 s` and
+   `+635.3 s` either side of the `session_seconds = 300` deadlines (`src/config.rs:660`,
+   capped to `1..=300` at `:198`), and the exit log shows `next_hop index 0` throughout,
+   so these are session-key renewals and not exit rotations. The *inference* drawn from
+   it - that a replaced session kills an already-established inner connection - was
+   wrong.
+
+   It was tested directly rather than argued
+   ([evidence](evidence/ROTATION_HELD_CONNECTION_20261130.json)).
+   `tools/failover_lab.py --key-rotation`
+   holds **one** TCP connection open through a real chain while sessions rotate every
+   30 s with the exit pinned (the exit-rotation window is set to an hour, so every
+   rotation is key renewal and the inner address never changes), echoing a counter every
+   250 ms. Result: **7 rotations, 575 round trips over the full 150 s, and the connection
+   never broke.** An established flow survives same-exit session rotation. What a
+   rotation costs it is a stall, and the stalls are visible in the inter-round gaps -
+   six above one second, at `+15.0`, `+46.2`, `+56.9`, `+77.4`, `+108.6` and `+139.8 s`,
+   the largest **1.93 s**, against a median gap of 0.25 s, which is the probe's own sleep.
+
+   A 1.2-1.9 s stall cannot exhaust a 30 s page-load budget, so session replacement does
+   not explain the failures and **make-before-break rotation is not the fix for them**.
+   The gate is kept as a regression guard: flows surviving key renewal is a property
+   worth not losing.
+
+   **The clock makes no difference.** The same phase was repeated at the `fast` class
+   (4,000 pps) with the kernel wire clock confirmed running from the client's own cloak
+   status - `running: true`, 276,446 packets fed, 17,284 decoys, `late: 0`, `skipped: 0`,
+   so it was genuinely clocked and not missing ticks. Result: **577 round trips, no
+   break, largest stall 1.81 s**, six stalls between 1.02 and 1.81 s, median gap 0.25 s.
+   Indistinguishable from the unclocked run, so `FixedWindow` recovery after a rotation
+   is not a factor either. (Setting `CPVPN_WIRE_CLOCK_PPS` is not itself proof the clock
+   ran - it is ignored when unparseable and the carrier can fall back - so the lab now
+   records the clock's own status and the first clocked attempt was discarded for lacking
+   it.)
+
+   One difference from the measured runs remains and is stated rather than glossed: the
+   lab chain is two hops where `relay30` is three, so a rebuild there costs more than
+   1.81 s. For that to exhaust a 30 s budget the third hop would have to make the stall
+   roughly fifteen times worse, which no measurement suggests. It does not change the
+   finding that the flow is not destroyed, which was the claim under test.
+
+   A correction to the earlier wording: the first version of this gate ran during the
+   *exit*-rotation phase and failed, which looked like confirmation. It was not. The
+   connection died at `+15.0 s`, exactly at the first exit change, and an exit change
+   moves the flow's public source address to a different host, so the destination resets
+   it. No client-side change can carry a TCP connection across that and it is not a
+   defect. Measuring key renewal and exit rotation together blames the data plane for
+   correct behaviour, which is why they are now separate phases and why the gate refuses
+   to return a verdict at all if the exit moved during the phase.
 
 2. **Over-capacity backpressure, in round 5.** Round 5's three failures sit inside one
    session whose exit recorded `rate_dropped: 8741`, where every other session in both
@@ -386,13 +428,18 @@ Two separate mechanisms account for the losses, and only one of them is a defect
    sharp enough here to exhaust a 30 s page-load budget.
 
 Shortening the rotation drain to 50 ms and the clean reconnect to 20 ms in `545c42e`
-reduced the blackout but did not make replacement non-disruptive, and the load-success
-margin moved the wrong way. The next step for mechanism 1 is a make-before-break
-rotation - establishing the replacement session and moving the carrier onto it before
-the old session closes - rather than further timeout tuning; the exact reason a replaced
-session kills an already-established inner connection is still to be pinned down, and
-the reconnect events carry no timestamps, which is the first thing to fix. Mechanism 2
-is a capacity argument that belongs in the published trade-off rather than in a patch.
+reduced the blackout, and the load-success margin still moved the wrong way - consistent
+with the refutation above, since neither timeout was the constraint.
+
+With mechanism 1 eliminated, **mechanism 2 is the only surviving explanation** on the
+evidence in hand, and it is a capacity argument that belongs in the published trade-off
+rather than in a patch: a constant-rate tunnel that carries about 46 Mbit/s cannot absorb
+a burst of parallel resources from a nearby CDN, and dropping the excess is how it
+signals congestion to the connections inside it. That is the cost of the shape. Whether
+it accounts for all thirteen losses is not yet established - it was measured in one
+session of one round - so the next measurement should size the stall and the drop rate
+under the clock itself, which the `rotation.json` artifact and the per-rotation stall
+numbers above now make possible. Further timeout tuning is not indicated.
 Until mechanism 1 is addressed the `-5` point load-success gate cannot pass.
 
 ### Next collection gates

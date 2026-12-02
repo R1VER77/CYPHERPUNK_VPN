@@ -7,6 +7,30 @@ private vulnerability reporting (see [SECURITY.md](../SECURITY.md)).
 
 ## Open
 
+### A mix qualification could have run on unverified Katzenpost binaries (found 30 Nov 2026)
+- **What:** the Day 2/Day 3 qualification runners take a local Katzenpost binary directory
+  through `KP_BIN_LOCAL`, tar it up and run the trial against it on a disposable VM. Nothing
+  compared those binaries against the hashes pinned in `third_party/SOURCES.json`, so a trial
+  could have been produced by programs that were not the pinned `v0.0.110`
+  (`bd15cab2f568167667478f7ac225576e4a993a94`) build and nothing in the result would have said so.
+- **Not affected:** the three trials already recorded. The local directory used for them
+  (`kpclientd`, `server`, `dirauth`, `genconfig`, `http-proxy-client`, `http-proxy-server`) was
+  checked after the fact and all six match the pinned hashes exactly.
+- **Compounding defect:** the documented alternative — unset `KP_BIN_LOCAL` and let the runner
+  build from the pinned source on the VM — **does not work**. The build dies in
+  `github.com/katzenpost/sqisign/bindings/go`: `disallowed LTO section ".llvmbc" in #cgo LDFLAGS`,
+  because that dependency ships a prebuilt static library carrying an LLVM LTO section the Go
+  linker refuses. A runner whose fallback cannot succeed meant a wrong or empty `KP_BIN_LOCAL`
+  produced a VM, a teardown and no measurement, costing a date-gated slot.
+- **Fix:** `tools/verify_katzenpost_bin.py` compares a directory against the pinned hashes and
+  refuses on any mismatch or missing program; `run_gcp_day3_asia.sh` runs it before uploading and
+  writes the report to `docs/evidence/`. The runner now refuses outright when `KP_BIN_LOCAL` is
+  unset, naming the sqisign failure, instead of attempting a build that cannot finish, and the
+  remote side refuses rather than silently falling back. A test pins `build.sh` and
+  `SOURCES.json` to the same program list so the two cannot drift.
+- **Status:** fixed. The sqisign build failure is upstream and remains unfixed, so prebuilt
+  pinned binaries are the only supported path until it is.
+
 ### Transitive `glib` unsoundness advisory, not fixable at this Tauri major (found 29 Nov 2026)
 - **What:** GitHub advisory on the default branch — unsoundness in the `Iterator` and
   `DoubleEndedIterator` impls for `glib::VariantStrIter`, affecting `glib >= 0.15.0, < 0.20.0`.
