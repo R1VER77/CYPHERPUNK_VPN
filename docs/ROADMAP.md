@@ -354,6 +354,21 @@ The owner's full-stack hybrid-PQ and SafeCurves requirements remain target polic
   (the forbidden act modeled and refused), and no downgrade - run over every open
   migration the inventory records. A physical rotation on real hardware remains
   owner-side.
+- [ ] Remove the single-post-quantum-family dependency from the data plane. Anthropic's
+  30 November 2026 Module-LWE results break nothing deployed, but every post-quantum leg
+  in the product rested on structured lattices alone, and both CIRG and the CSA recommend
+  hybridising across distinct mathematical families
+  ([analysis](PQ_LATTICE_RISK_20261201.md), [D022](DECISIONS.md)).
+  The **paced link** reached this on 1 December: v3 carries X25519 + ML-KEM-1024 + HQC-256
+  behind the existing version byte, with `formal/link/link_v3.spthy` proving
+  `one_family_is_not_enough` (breaking X25519 and ML-KEM together, with the PSK, still
+  does not yield the session key) and three mutants falsifying.
+  **Acceptance gate, not yet passed:** the feature is off by default, so the shipped build
+  is still single-family. The gate is (a) final FIPS 207 and `hqc-kem` at a stable 1.0 with
+  a third-party audit, which is what turns the link leg on by default, and (b) the same
+  family diversity on the **QUIC tunnels and the cloak**, which is where
+  harvest-now-decrypt-later actually applies and where rustls owns the key schedule, so it
+  needs a Rosenpass-style layer above QUIC rather than a TLS group. Neither is done.
 - [ ] Publish scientific claims/whitepaper figures only after the corresponding formal,
   live empirical and independent-review gates. Synthetic chance-level classification
   and primitive timings remain labelled research results.

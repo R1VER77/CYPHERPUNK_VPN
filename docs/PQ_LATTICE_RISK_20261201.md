@@ -105,10 +105,29 @@ Any of the following moves this from hedge to incident and should reopen this fi
 
 ## What we are doing
 
-Recorded as [D022](DECISIONS.md). In short: a second post-quantum KEM family (HQC, code-based)
-is added above QUIC rather than inside TLS, because `rustls 0.23.46` exposes no SafeCurves-based
+Recorded as [D022](DECISIONS.md). A second post-quantum KEM family (HQC-256, code-based) is
+added above QUIC rather than inside TLS, because `rustls 0.23.46` exposes no SafeCurves-based
 ML-KEM-1024 hybrid and no external-PSK API. The tunnel's TLS group stays `X25519MLKEM768`; the
 alternatives would have required either a NIST P-curve or the loss of the classical leg.
+
+**Landed on the paced link (1 December 2026).** Link v3 (`OFFER_V3`/`ANSWER_V3`) carries
+X25519 + ML-KEM-1024 + HQC-256 through the same dual-PRF combiner. It cost no wire break,
+because the handshake already had a version byte. Every field is fixed-length and both
+messages are hashed whole into the transcript, so no leg can be dropped, shortened or
+reordered. HQC's randomness comes from the same `SystemRandom` as the rest of the handshake,
+through the deterministic entry points, rather than from a second generator.
+
+`formal/link/link_v3.spthy` proves the property this is all for, as
+`one_family_is_not_enough`: an adversary who breaks **every structured-lattice assumption at
+once** -- X25519 to Shor and ML-KEM to this line of work -- and who also holds the link PSK,
+still does not learn the session key. Three mutants, each dropping one leg from the KDF,
+falsify as they must.
+
+It ships **behind the `hqc` cargo feature and off by default**, so the default build is still
+single-family. The gate for turning it on is a final FIPS 207 and `hqc-kem` reaching a stable
+1.0 with a third-party audit. **Still single-family: the QUIC tunnels and the cloak**, which
+are the surfaces where harvest-now-decrypt-later actually applies. That is the next piece of
+work, and it is larger, because rustls owns that key schedule.
 
 ## What we are not doing
 

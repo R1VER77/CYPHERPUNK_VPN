@@ -69,6 +69,7 @@ SCAN_PATTERNS: dict[str, str] = {
     "RSA-FDH": r"rsa\.generate_private_key|blind_rsa|RSA-FDH|rsa\b.*3072|KEY_BITS\s*=\s*3072",
     "ML-KEM-768": r"ml.?kem.?768|ML-KEM-768|MlKem768|kyber768|Kyber768",
     "ML-KEM-1024": r"ml.?kem.?1024|ML-KEM-1024|MlKem1024",
+    "HQC-256": r"hqc_kem|hqc256|Hqc256|HQC-256|\bHQC\b",
     "ML-DSA-44": r"ml.?dsa.?44|ML-DSA-44|MlDsa44",
     "ML-DSA-65": r"ml.?dsa.?65|ML-DSA-65|MlDsa65",
     "X-Wing": r"x.?wing|XWing|X-WING",
@@ -143,6 +144,7 @@ REGISTRY = [
             "X25519",
             "ML-KEM-1024",
             "ML-KEM-768",
+            "HQC-256",
             "ChaCha20-Poly1305",
             "HKDF",
             "SHA-512",
@@ -152,18 +154,23 @@ REGISTRY = [
         "classification": "hybrid",
         "classical_half": "ephemeral X25519 ECDH in every handshake",
         "pq_half": (
-            "v2 (the default initiator): ML-KEM-1024 encapsulation alongside, combined by the dual-PRF "
-            "HKDF-SHA-512 XOR HKDF-SHA3-512 over a 128-byte dual transcript; v1 (responder-only, kept for "
-            "compatibility): ML-KEM-768 with HKDF-SHA256"
+            "v3 (the `hqc` feature, off by default): ML-KEM-1024 AND code-based HQC-256, two "
+            "post-quantum families on unrelated hard problems, combined with X25519 by the dual-PRF "
+            "HKDF-SHA-512 XOR HKDF-SHA3-512 over a 128-byte dual transcript. v2 (the default "
+            "initiator): the same without the HQC leg. v1 (responder-only, refused unless "
+            "CPVPN_LINK_V1_RESPONDER=1): ML-KEM-768 with HKDF-SHA256"
         ),
         "hardware": "none (link keys are session keys, sealed at rest by keyguard)",
         "pq_test": (
-            "link_v2_mlkem1024_dual_hkdf_agrees_binds_transcript_and_keeps_v1_compat + formal/ link model lemmas"
+            "link_v2_mlkem1024_dual_hkdf_agrees_binds_transcript_and_keeps_v1_compat, the three_family_tests "
+            "module (agreement, transcript binding, the HQC leg reaching the KDF, domain separation from "
+            "v2), tools/test_link_downgrade.py + formal/ link model lemmas"
         ),
         "migration": (
-            "open: hybrid landed at v2, but the post-quantum leg is a single algebraic family (X25519 is not "
-            "a post-quantum leg, so a quantum adversary faces lattices alone). A second PQ KEM family is "
-            "being added behind the OFFER/ANSWER version byte, which makes it a wire-compatible change. "
+            "open: v3 adds the second post-quantum family (HQC-256) behind the OFFER/ANSWER version "
+            "byte, so it cost no wire break; it is implemented and tested but ships behind the `hqc` "
+            "cargo feature, OFF by default, until FIPS 207 is final and hqc-kem reaches a stable 1.0 "
+            "with a third-party audit. The default build is still single-family. "
             "See PQ_LATTICE_RISK_20261201.md and DECISIONS.md D022"
         ),
     },
@@ -364,6 +371,7 @@ def build_inventory(root: Path = None) -> dict:
         "RSA-FDH",
         "ML-KEM-768",
         "ML-KEM-1024",
+        "HQC-256",
         "ML-DSA-44",
         "ML-DSA-65",
         "X-Wing",
@@ -508,6 +516,8 @@ class InterfaceInventoryTests(unittest.TestCase):
             "P-256/ES256",
             "RSA-FDH",
             "ML-KEM-768",
+            "ML-KEM-1024",
+            "HQC-256",
             "ML-DSA-44",
             "ML-DSA-65",
             "X-Wing",

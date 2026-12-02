@@ -1,0 +1,152 @@
+// link_v3.spthy — Tamarin model of the THREE-FAMILY paced link handshake (link v3).
+// Companion to src/link.rs (InitiatorV3, respond_v3, session_keys_v3) and
+// docs/PQ_LATTICE_RISK_20261201.md.
+//
+// Why a separate model from link.spthy: that one describes the shipping default (v2,
+// X25519 + ML-KEM-1024), and it must keep describing it. v3 is the `hqc` feature build,
+// which adds a code-based HQC-256 leg so the post-quantum protection rests on two
+// unrelated hard problems rather than on structured lattices alone.
+//
+// MODELED: a link PSK shared by two servers; the offer carries an ephemeral X25519 key and
+// TWO independent KEM encapsulation keys under k1 = h(psk, sid); the answer returns the DH
+// share and both ciphertexts; the directional keys mix psk, the DH secret, BOTH KEM
+// secrets, the direction and the transcript hash. X25519 is the diffie-hellman builtin;
+// each KEM is the asymmetric-encryption builtin under its own key, which keeps them
+// independent: breaking one yields nothing about the other.
+//
+// LEMMAS (each must verify; the mutants in tools/tamarin_check.py must falsify):
+//  0. executable                      an honest handshake and cell exist.
+//  1. session_key_secrecy_before_leak a session key is known only after a PSK leak.
+//  2. psk_forward_secrecy             THE POINT OF v3: even with the PSK leaked, the key is
+//                                     known only if ALL THREE of X25519, ML-KEM and HQC
+//                                     were broken for the session. Two are not enough.
+//  3. one_family_is_not_enough        the same property stated as the thing an attacker
+//                                     cannot do: breaking the whole lattice family
+//                                     (X25519 by Shor and ML-KEM by cryptanalysis) still
+//                                     leaves the session key secret.
+//  4. handshake_binding               an answer follows an offer under the same PSK.
+//  5. no_reflection / 6. no_amplification  as in link.spthy.
+//
+// ABSTRACTED: the dual-PRF combiner (HKDF-SHA-512 XOR HKDF-SHA3-512) is h over the same
+// inputs, as in link.spthy; the answer travels in the clear here, which only helps the
+// adversary. NOT MODELED: replay window, rotation timers, AEAD internals, fragmentation.
+theory link_paced_v3
+begin
+
+builtins: hashing, symmetric-encryption, asymmetric-encryption, diffie-hellman
+
+rule enroll:
+  [ Fr(~psk) ]
+  --[ LinkPsk(~psk) ]->
+  [ !Psk(~psk) ]
+
+rule psk_leak:
+  [ !Psk(psk) ]
+  --[ PskLeaked(psk) ]->
+  [ Out(psk) ]
+
+rule offer:
+  [ !Psk(psk), Fr(~sid), Fr(~x), Fr(~dk), Fr(~dq) ]
+  --[ Offered(psk, ~sid, 'g'^~x, pk(~dk), pk(~dq)) ]->
+  [ St_A(psk, ~sid, ~x, ~dk, ~dq), !EphA(~sid, ~x, ~dk, ~dq),
+    Out(<~sid, senc(<'g'^~x, pk(~dk), pk(~dq)>, h(<psk, ~sid, 'k1'>))>) ]
+
+// Breaking one primitive for one session. Three separate rules, so a trace can break any
+// subset and the lemmas can say exactly which subsets are survivable.
+rule break_x25519:
+  [ !EphA(sid, x, dk, dq) ]
+  --[ XBroken(sid) ]->
+  [ Out(x) ]
+
+rule break_mlkem:
+  [ !EphA(sid, x, dk, dq) ]
+  --[ KemBroken(sid) ]->
+  [ Out(dk) ]
+
+rule break_hqc:
+  [ !EphA(sid, x, dk, dq) ]
+  --[ HqcBroken(sid) ]->
+  [ Out(dq) ]
+
+rule answer:
+  let ct = aenc(~m, pkk)
+      cq = aenc(~q, pkq)
+      th = h(<sid, gx, pkk, pkq, 'g'^~y, ct, cq>)
+      ka = h(<psk, gx^~y, ~m, ~q, 'AtoB', th>)
+      kb = h(<psk, gx^~y, ~m, ~q, 'BtoA', th>)
+  in
+  [ !Psk(psk), In(<sid, senc(<gx, pkk, pkq>, h(<psk, sid, 'k1'>))>), Fr(~y), Fr(~m), Fr(~q) ]
+  --[ Answered(psk, sid, gx, pkk, pkq), SessionKeys(psk, sid, gx, pkk, pkq, ka, kb) ]->
+  [ !St_B(psk, sid, ka, kb), Out(<sid, 'g'^~y, ct, cq>) ]
+
+rule initiator_key:
+  let th = h(<sid, 'g'^x, pk(dk), pk(dq), ey, ct, cq>)
+      ka = h(<psk, ey^x, adec(ct, dk), adec(cq, dq), 'AtoB', th>)
+      kb = h(<psk, ey^x, adec(ct, dk), adec(cq, dq), 'BtoA', th>)
+  in
+  [ St_A(psk, sid, x, dk, dq), In(<sid, ey, ct, cq>) ]
+  --[ InitiatorKeys(psk, sid, ka, kb) ]->
+  [ !St_A2(psk, sid, ka, kb) ]
+
+rule a_send:
+  [ !St_A2(psk, sid, ka, kb), Fr(~p) ]
+  --[ CellSentA(sid, ~p) ]->
+  [ Out(senc(~p, ka)) ]
+
+rule b_send:
+  [ !St_B(psk, sid, ka, kb), Fr(~p) ]
+  --[ CellSentB(sid, ~p) ]->
+  [ Out(senc(~p, kb)) ]
+
+rule b_accept:
+  [ !St_B(psk, sid, ka, kb), In(senc(p, ka)) ]
+  --[ CellAcceptedB(sid, p) ]->
+  []
+
+rule a_accept:
+  [ !St_A2(psk, sid, ka, kb), In(senc(p, kb)) ]
+  --[ CellAcceptedA(sid, p) ]->
+  []
+
+lemma executable:
+  exists-trace
+  "Ex psk sid gx pkk pkq ka kb p #i #j #k.
+     SessionKeys(psk, sid, gx, pkk, pkq, ka, kb) @i & CellSentA(sid, p) @j
+     & CellAcceptedB(sid, p) @k & #i < #j & #j < #k"
+
+lemma session_key_secrecy_before_leak:
+  "All psk sid gx pkk pkq ka kb #i #j.
+     SessionKeys(psk, sid, gx, pkk, pkq, ka, kb) @i & K(ka) @j ==>
+     Ex #l. PskLeaked(psk) @l"
+
+lemma psk_forward_secrecy:
+  // Only sessions whose offer an honest initiator made: once the PSK leaks the adversary
+  // can open sessions of its own, which is not a forward-secrecy failure. Three families:
+  // even with the PSK leaked, the key is known only if ALL THREE were broken.
+  "All psk sid gx pkk pkq ka kb #i #j #o.
+     SessionKeys(psk, sid, gx, pkk, pkq, ka, kb) @i & K(ka) @j
+     & Offered(psk, sid, gx, pkk, pkq) @o ==>
+     (Ex #a. XBroken(sid) @a) & (Ex #b. KemBroken(sid) @b) & (Ex #c. HqcBroken(sid) @c)"
+
+lemma one_family_is_not_enough:
+  // The reason v3 exists, stated directly: an adversary who breaks every structured-lattice
+  // assumption at once -- X25519 to Shor and ML-KEM to the Module-LWE line of work -- and
+  // who also holds the PSK, still does not learn the session key while HQC stands.
+  "All psk sid gx pkk pkq ka kb #i #j #o.
+     SessionKeys(psk, sid, gx, pkk, pkq, ka, kb) @i & K(ka) @j
+     & Offered(psk, sid, gx, pkk, pkq) @o ==>
+     Ex #c. HqcBroken(sid) @c"
+
+lemma handshake_binding:
+  "All psk sid gx pkk pkq #i. Answered(psk, sid, gx, pkk, pkq) @i ==>
+     (Ex #j. Offered(psk, sid, gx, pkk, pkq) @j & #j < #i) | (Ex #l. PskLeaked(psk) @l)"
+
+lemma no_reflection:
+  "All sid p #i. CellAcceptedA(sid, p) @i ==>
+     (Ex #j. CellSentB(sid, p) @j) | (Ex psk #l. PskLeaked(psk) @l)"
+
+lemma no_amplification:
+  "All sid p #i. CellAcceptedB(sid, p) @i ==>
+     (Ex #j. CellSentA(sid, p) @j) | (Ex psk #l. PskLeaked(psk) @l)"
+
+end

@@ -7,8 +7,16 @@ license = "AGPL-3.0-or-later"
 description = "Experimental nested hybrid-PQ tunnel with a ciphertext-only cloud relay"
 default-run = "cypherpunk-vpn"
 
+[features]
+default = []
+# A second post-quantum KEM family (code-based) alongside ML-KEM on the paced link.
+# Off by default: hqc-kem is 0.1.0-rc.0, FIPS 207 is still an initial public draft, and a
+# final standard may change the wire format. See docs/DECISIONS.md D022.
+hqc = ["dep:hqc-kem"]
+
 [dependencies]
 anyhow = "=1.0.104"
+hqc-kem = { version = "=0.1.0-rc.0", optional = true }
 bytes = "=1.12.1"
 clap = { version = "=4.6.7", features = ["derive"] }
 libc = "=0.2.191"

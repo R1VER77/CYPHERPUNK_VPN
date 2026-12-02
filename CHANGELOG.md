@@ -16,6 +16,15 @@ measured figure in the docs names the version it was measured on.
   [the lattice risk review](docs/PQ_LATTICE_RISK_20261201.md) and
   [D022](docs/DECISIONS.md). A second, code-based family is being added above QUIC, because
   rustls offers no SafeCurves ML-KEM-1024 hybrid and no external-PSK API.
+- **A second post-quantum family on the paced link.** Link v3 adds a code-based HQC-256
+  leg beside ML-KEM-1024, so the two post-quantum halves rest on unrelated hard problems
+  and a break of structured lattices leaves one standing. It needed no wire break: the
+  handshake already carried a version byte, which is what that byte was for. A Tamarin
+  model proves the point directly -- an adversary who breaks X25519 *and* ML-KEM together,
+  and holds the link PSK, still does not learn the session key. It is **off by default**,
+  behind the `hqc` cargo feature, until FIPS 207 is final and the implementation is
+  audited; the default build is unchanged. The QUIC tunnels and the cloak are still
+  single-family and are the next piece of work.
 - **The paced link no longer answers its own legacy handshake on request.** A peer could
   ask for v1 (ML-KEM-768 with a single HKDF-SHA256) instead of v2 (ML-KEM-1024 with the
   dual-PRF KDF) and get it, with nothing counted and nothing logged, although nothing this

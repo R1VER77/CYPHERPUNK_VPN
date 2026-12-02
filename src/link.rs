@@ -89,6 +89,12 @@ const OFFER: u8 = 1;
 const ANSWER: u8 = 2;
 const OFFER_V2: u8 = 3;
 const ANSWER_V2: u8 = 4;
+/// v3 (OFFER_V3/ANSWER_V3, `hqc` feature): X25519 + ML-KEM-1024 + HQC-256, same dual-PRF
+/// KDF. The point of v3 is family diversity, not a bigger lattice: ML-KEM and HQC rest on
+/// unrelated hard problems, so a break of structured lattices leaves the code-based leg
+/// standing. See docs/PQ_LATTICE_RISK_20261201.md and DECISIONS.md D022.
+const OFFER_V3: u8 = 5;
+const ANSWER_V3: u8 = 6;
 
 /// v1 offers refused since process start.
 ///
@@ -509,6 +515,49 @@ fn dual_hkdf_expand_32(
     Ok(())
 }
 
+/// KDF domain labels run one ahead of the wire version, for historical reasons: wire v1
+/// derives under `.../link/v2/`, wire v2 under `.../link/v3/`, and so wire v3 under
+/// `.../link/v4/`. The numbers are not the protocol version and must not be "corrected" to
+/// match it -- what matters is that no two protocols ever share a label, and renumbering
+/// would make two of them collide.
+#[cfg(feature = "hqc")]
+const V3_LABEL: &[u8] = b"cypherpunk-vpn/link/v4/";
+#[cfg(feature = "hqc")]
+const V3_HANDSHAKE_LABEL: &[u8] = b"cypherpunk-vpn/link/v4/handshake";
+
+/// Link v3 next-session keys. Identical in shape to v2 -- dual transcript hash fed into the
+/// dual-PRF combiner -- with the HQC-256 shared secret appended to the IKM as a third leg.
+/// Each leg is a fixed 32 bytes in a fixed order, so the concatenation is unambiguous.
+#[cfg(feature = "hqc")]
+fn session_keys_v3(psk: &[u8; 32], offer: &[u8], answer: &[u8], secrets: &[u8]) -> Result<Keys> {
+    use sha2::Digest;
+    ensure!(secrets.len() == 96, "v3 needs exactly three 32-byte legs");
+
+    let mut h2 = sha2::Sha512::new();
+    h2.update(V3_HANDSHAKE_LABEL);
+    h2.update((offer.len() as u32).to_be_bytes());
+    h2.update(offer);
+    h2.update(answer);
+    let d2 = h2.finalize();
+
+    let mut h3 = sha3::Sha3_512::new();
+    h3.update(V3_HANDSHAKE_LABEL);
+    h3.update((offer.len() as u32).to_be_bytes());
+    h3.update(offer);
+    h3.update(answer);
+    let d3 = h3.finalize();
+
+    let mut th = [0u8; 128];
+    th[..64].copy_from_slice(&d2);
+    th[64..].copy_from_slice(&d3);
+
+    let mut keys = ([0u8; 32], [0u8; 32]);
+    for (dir, out) in [(Dir::Forward, &mut keys.0), (Dir::Reverse, &mut keys.1)] {
+        dual_hkdf_expand_32(psk, secrets, &[V3_LABEL, dir.info(), &th], out)?;
+    }
+    Ok(keys)
+}
+
 /// Link v2 next-session keys: dual transcript hash (SHA-512 || SHA3-512) fed into
 /// dual-PRF HKDF-SHA-512 XOR HKDF-SHA3-512 over PSK + X25519 + ML-KEM-1024 shared secrets.
 fn session_keys_v2(psk: &[u8; 32], offer: &[u8], answer: &[u8], secrets: &[u8]) -> Result<Keys> {
@@ -552,6 +601,9 @@ struct InitiatorV2 {
 }
 
 impl InitiatorV2 {
+    // Unused in an `hqc` build, which always offers v3, but kept so the fallback suite
+    // stays compiled and tested rather than rotting behind the feature.
+    #[cfg_attr(feature = "hqc", allow(dead_code))]
     fn new() -> Result<Self> {
         use aws_lc_rs::{agreement, kem};
         let rng = SystemRandom::new();
@@ -641,6 +693,223 @@ fn respond_v2(psk: &[u8; 32], offer: &[u8]) -> Result<(Vec<u8>, Keys)> {
     secrets.extend_from_slice(k.as_ref());
     let keys = session_keys_v2(psk, offer, &answer, &secrets)?;
     Ok((answer, keys))
+}
+
+/// Wire sizes for the v3 legs. Every field is fixed-length, so the offer and answer parse
+/// by exact length: a leg cannot be shortened, dropped or reordered without the message
+/// failing to parse at all, and `session_keys_v3` hashes both messages whole, so the legs
+/// are transcript-bound as well.
+#[cfg(feature = "hqc")]
+mod v3_sizes {
+    pub const X25519: usize = 32;
+    pub const MLKEM1024_EK: usize = 1568;
+    pub const MLKEM1024_CT: usize = 1568;
+    pub const HQC_EK: usize = hqc_kem::hqc256::PUBLIC_KEY_SIZE;
+    pub const HQC_CT: usize = hqc_kem::hqc256::CIPHERTEXT_SIZE;
+    pub const HQC_SEED: usize = 32;
+    pub const HQC_MSG: usize = hqc_kem::hqc256::MESSAGE_SIZE;
+    pub const HQC_SALT: usize = 16;
+}
+
+/// Link v3 initiator: ephemeral X25519 + ML-KEM-1024 + HQC-256, dual-PRF KDF.
+///
+/// HQC's randomness comes from the same `SystemRandom` the rest of this handshake uses,
+/// via the deterministic key-generation and encapsulation entry points, rather than from a
+/// second userspace generator: one entropy source, and it is the kernel's.
+#[cfg(feature = "hqc")]
+struct InitiatorV3 {
+    next: [u8; SESSION_ID],
+    x25519: aws_lc_rs::agreement::EphemeralPrivateKey,
+    mlkem: aws_lc_rs::kem::DecapsulationKey,
+    hqc: hqc_kem::hqc256::DecapsulationKey,
+    offer: Vec<u8>,
+}
+
+#[cfg(feature = "hqc")]
+impl InitiatorV3 {
+    fn new() -> Result<Self> {
+        use aws_lc_rs::{agreement, kem};
+        let rng = SystemRandom::new();
+        let mut next = [0u8; SESSION_ID];
+        rng.fill(&mut next)
+            .map_err(|_| anyhow::anyhow!("no randomness"))?;
+        let x25519 = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
+            .map_err(|_| anyhow::anyhow!("x25519 keygen"))?;
+        let mlkem = kem::DecapsulationKey::generate(&kem::ML_KEM_1024)
+            .map_err(|_| anyhow::anyhow!("ml-kem-1024 keygen"))?;
+        let mut seed = zeroize::Zeroizing::new([0u8; v3_sizes::HQC_SEED]);
+        rng.fill(seed.as_mut())
+            .map_err(|_| anyhow::anyhow!("no randomness"))?;
+        let (hqc_ek, hqc) = hqc_kem::hqc256::generate_key_deterministic(&seed);
+
+        let mut offer = next.to_vec();
+        offer.extend_from_slice(
+            x25519
+                .compute_public_key()
+                .map_err(|_| anyhow::anyhow!("x25519"))?
+                .as_ref(),
+        );
+        offer.extend_from_slice(
+            mlkem
+                .encapsulation_key()
+                .map_err(|_| anyhow::anyhow!("ml-kem-1024"))?
+                .key_bytes()
+                .map_err(|_| anyhow::anyhow!("ml-kem-1024"))?
+                .as_ref(),
+        );
+        offer.extend_from_slice(hqc_ek.as_ref());
+        ensure!(
+            offer.len() == SESSION_ID + v3_sizes::X25519 + v3_sizes::MLKEM1024_EK + v3_sizes::HQC_EK,
+            "v3 offer is the wrong length"
+        );
+        Ok(InitiatorV3 {
+            next,
+            x25519,
+            mlkem,
+            hqc,
+            offer,
+        })
+    }
+
+    fn finish(self, psk: &[u8; 32], answer: &[u8]) -> Result<Keys> {
+        use aws_lc_rs::{agreement, kem};
+        let x = SESSION_ID + v3_sizes::X25519;
+        let m = x + v3_sizes::MLKEM1024_CT;
+        ensure!(
+            answer.len() == m + v3_sizes::HQC_CT && answer[..SESSION_ID] == self.next,
+            "answer to another offer"
+        );
+        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, &answer[SESSION_ID..x]);
+        let mut secrets = zeroize::Zeroizing::new(agreement::agree_ephemeral(
+            self.x25519,
+            peer,
+            anyhow::anyhow!("x25519"),
+            |k| Ok(k.to_vec()),
+        )?);
+        let k = self
+            .mlkem
+            .decapsulate(kem::Ciphertext::from(&answer[x..m]))
+            .map_err(|_| anyhow::anyhow!("ml-kem-1024 decapsulation"))?;
+        secrets.extend_from_slice(k.as_ref());
+        // Fail closed on the code-based leg exactly as on the lattice one: a v3 session
+        // whose HQC half did not verify is not a v2 session, it is no session.
+        let ct = hqc_kem::hqc256::Ciphertext::try_from(&answer[m..])
+            .map_err(|_| anyhow::anyhow!("bad hqc-256 ciphertext"))?;
+        secrets.extend_from_slice(self.hqc.decapsulate(&ct).as_ref());
+        session_keys_v3(psk, &self.offer, answer, &secrets)
+    }
+}
+
+/// Link v3 responder: ephemeral X25519 + ML-KEM-1024 + HQC-256 encapsulation + dual-PRF KDF.
+#[cfg(feature = "hqc")]
+fn respond_v3(psk: &[u8; 32], offer: &[u8]) -> Result<(Vec<u8>, Keys)> {
+    use aws_lc_rs::{agreement, kem};
+    let x = SESSION_ID + v3_sizes::X25519;
+    let m = x + v3_sizes::MLKEM1024_EK;
+    ensure!(
+        offer.len() == m + v3_sizes::HQC_EK,
+        "v3 offer is the wrong length"
+    );
+    let rng = SystemRandom::new();
+    let mine = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
+        .map_err(|_| anyhow::anyhow!("x25519 keygen"))?;
+    let mut answer = offer[..SESSION_ID].to_vec();
+    answer.extend_from_slice(
+        mine.compute_public_key()
+            .map_err(|_| anyhow::anyhow!("x25519"))?
+            .as_ref(),
+    );
+    let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, &offer[SESSION_ID..x]);
+    let mut secrets = zeroize::Zeroizing::new(agreement::agree_ephemeral(
+        mine,
+        peer,
+        anyhow::anyhow!("x25519"),
+        |k| Ok(k.to_vec()),
+    )?);
+    let ek = kem::EncapsulationKey::new(&kem::ML_KEM_1024, &offer[x..m])
+        .map_err(|_| anyhow::anyhow!("bad ml-kem-1024 key"))?;
+    let (ct, k) = ek
+        .encapsulate()
+        .map_err(|_| anyhow::anyhow!("ml-kem-1024 encapsulation"))?;
+    answer.extend_from_slice(ct.as_ref());
+    secrets.extend_from_slice(k.as_ref());
+
+    let hqc_ek = hqc_kem::hqc256::EncapsulationKey::try_from(&offer[m..])
+        .map_err(|_| anyhow::anyhow!("bad hqc-256 key"))?;
+    let mut msg = zeroize::Zeroizing::new([0u8; v3_sizes::HQC_MSG]);
+    let mut salt = [0u8; v3_sizes::HQC_SALT];
+    rng.fill(msg.as_mut())
+        .map_err(|_| anyhow::anyhow!("no randomness"))?;
+    rng.fill(&mut salt)
+        .map_err(|_| anyhow::anyhow!("no randomness"))?;
+    let (hqc_ct, hqc_ss) = hqc_ek
+        .encapsulate_deterministic(msg.as_ref(), &salt)
+        .map_err(|_| anyhow::anyhow!("hqc-256 encapsulation"))?;
+    answer.extend_from_slice(hqc_ct.as_ref());
+    secrets.extend_from_slice(hqc_ss.as_ref());
+
+    let keys = session_keys_v3(psk, offer, &answer, &secrets)?;
+    Ok((answer, keys))
+}
+
+/// Whichever initiator this build offers: v3 when the `hqc` feature is on, v2 otherwise.
+/// Never v1 -- nothing here has ever sent a v1 offer, which is why the responder can
+/// refuse them by default.
+enum LinkInitiator {
+    #[cfg_attr(feature = "hqc", allow(dead_code))]
+    V2(InitiatorV2),
+    // Boxed: an HQC-256 decapsulation key and offer put this variant at about 14 KB, and
+    // an unboxed enum would carry that on every stack move of the smaller one too.
+    #[cfg(feature = "hqc")]
+    V3(Box<InitiatorV3>),
+}
+
+impl LinkInitiator {
+    /// The strongest exchange this build supports. There is deliberately no negotiation
+    /// and no fallback: offering a weaker suite because a peer did not answer would hand
+    /// an attacker a downgrade by dropping packets.
+    fn new() -> Result<Self> {
+        #[cfg(feature = "hqc")]
+        {
+            Ok(LinkInitiator::V3(Box::new(InitiatorV3::new()?)))
+        }
+        #[cfg(not(feature = "hqc"))]
+        {
+            Ok(LinkInitiator::V2(InitiatorV2::new()?))
+        }
+    }
+
+    fn next(&self) -> [u8; SESSION_ID] {
+        match self {
+            LinkInitiator::V2(i) => i.next,
+            #[cfg(feature = "hqc")]
+            LinkInitiator::V3(i) => i.next,
+        }
+    }
+
+    fn offer(&self) -> &[u8] {
+        match self {
+            LinkInitiator::V2(i) => &i.offer,
+            #[cfg(feature = "hqc")]
+            LinkInitiator::V3(i) => &i.offer,
+        }
+    }
+
+    fn kind(&self) -> u8 {
+        match self {
+            LinkInitiator::V2(_) => OFFER_V2,
+            #[cfg(feature = "hqc")]
+            LinkInitiator::V3(_) => OFFER_V3,
+        }
+    }
+
+    fn finish(self, psk: &[u8; 32], answer: &[u8]) -> Result<Keys> {
+        match self {
+            LinkInitiator::V2(i) => i.finish(psk, answer),
+            #[cfg(feature = "hqc")]
+            LinkInitiator::V3(i) => (*i).finish(psk, answer),
+        }
+    }
 }
 
 /// The sender's half of one v1 key exchange: its ephemeral keys and the offer it sent.
@@ -749,14 +1018,26 @@ fn respond(psk: &[u8; 32], offer: &[u8]) -> Result<(Vec<u8>, Keys)> {
 }
 
 /// A handshake message cut to fit cells: kind, part, parts, bytes.
-fn fragments(kind: u8, msg: &[u8], cell: usize) -> Vec<Vec<u8>> {
-    let room = cell - 2 - FRAGMENT_HEADER;
+///
+/// The part and count fields are single bytes, so a message needing more than 255
+/// fragments cannot be represented: it used to wrap silently and reassemble as garbage.
+/// v2 offers fit in two fragments at the cell sizes in use and v3's in fourteen, but the
+/// check is cheap and the failure it prevents is silent.
+fn fragments(kind: u8, msg: &[u8], cell: usize) -> Result<Vec<Vec<u8>>> {
+    let room = cell
+        .checked_sub(2 + FRAGMENT_HEADER)
+        .filter(|r| *r > 0)
+        .context("cell too small for a handshake fragment")?;
     let chunks: Vec<&[u8]> = msg.chunks(room).collect();
-    chunks
+    ensure!(
+        chunks.len() <= u8::MAX as usize,
+        "handshake message needs more than 255 fragments"
+    );
+    Ok(chunks
         .iter()
         .enumerate()
         .map(|(i, c)| [&[kind, i as u8, chunks.len() as u8][..], c].concat())
-        .collect()
+        .collect())
 }
 
 /// Reassembles one handshake message from its fragments.
@@ -1017,7 +1298,7 @@ impl EgressCore {
         self.heard
             .store(self.born.elapsed().as_millis() as u64, Ordering::SeqCst);
         if o.control {
-            if let Some((ANSWER | ANSWER_V2, msg)) = assembler.feed(&o.payload) {
+            if let Some((ANSWER | ANSWER_V2 | ANSWER_V3, msg)) = assembler.feed(&o.payload) {
                 let _ = self.answers.try_send(msg);
             }
         } else if !o.payload.is_empty() && o.rekeyed {
@@ -1053,9 +1334,11 @@ fn egress_parts(
     });
     let handshake = tokio::spawn(async move {
         loop {
-            let Ok(me) = InitiatorV2::new() else { return };
-            let next = me.next;
-            let frags = fragments(OFFER_V2, &me.offer, cell);
+            let Ok(me) = LinkInitiator::new() else { return };
+            let next = me.next();
+            let Ok(frags) = fragments(me.kind(), me.offer(), cell) else {
+                return;
+            };
             let answer = loop {
                 lane.push_control(frags.clone());
                 match tokio::time::timeout(OFFER_EVERY, answered.recv()).await {
@@ -1265,31 +1548,44 @@ fn admit(
         let _ = peer.lane.rekey(*next, &key);
     }
     if o.control {
-        if let Some((kind @ (OFFER | OFFER_V2), offer)) = peer.assembler.feed(&o.payload) {
+        if let Some((kind @ (OFFER | OFFER_V2 | OFFER_V3), offer)) = peer.assembler.feed(&o.payload) {
             // Fail closed on the legacy suite: count the refusal and answer nothing, so a
             // peer cannot pick ML-KEM-768 + HKDF-SHA256 for us without the operator opting in.
             if kind == OFFER && !v1_responder_enabled() {
                 V1_OFFERS_REFUSED.fetch_add(1, Ordering::Relaxed);
             } else {
-                let answer_kind = if kind == OFFER_V2 { ANSWER_V2 } else { ANSWER };
+                let answer_kind = match kind {
+                    OFFER_V3 => ANSWER_V3,
+                    OFFER_V2 => ANSWER_V2,
+                    _ => ANSWER,
+                };
                 match &peer.answered {
                     // The same offer again: our answer was lost; resend it unchanged.
                     Some((next, answer, _)) if offer.get(..SESSION_ID) == Some(&next[..]) => {
-                        peer.lane.push_control(fragments(answer_kind, answer, cell));
+                        if let Ok(f) = fragments(answer_kind, answer, cell) {
+                            peer.lane.push_control(f);
+                        }
                     }
                     _ => {
-                        let res = if kind == OFFER_V2 {
-                            respond_v2(&psks[o.index], &offer)
-                        } else {
-                            respond(&psks[o.index], &offer)
+                        // A build without the `hqc` feature falls through to the
+                        // error arm for a v3 offer rather than answering it with a
+                        // different suite: a peer asking for three families gets no
+                        // session, never a quietly weaker one.
+                        let res = match kind {
+                            OFFER_V2 => respond_v2(&psks[o.index], &offer),
+                            OFFER => respond(&psks[o.index], &offer),
+                            #[cfg(feature = "hqc")]
+                            OFFER_V3 => respond_v3(&psks[o.index], &offer),
+                            _ => Err(anyhow::anyhow!("unsupported handshake kind")),
                         };
-                        if let Ok((answer, (fwd, rev))) = res {
+                        if let Ok((answer, (fwd, rev))) = res
+                            && let Ok(f) = fragments(answer_kind, &answer, cell)
+                        {
                             let fwd = zeroize::Zeroizing::new(fwd);
                             let next: [u8; SESSION_ID] =
                                 answer[..SESSION_ID].try_into().expect("id");
                             opener.add_session(next, o.index, &fwd, Some(o.id));
-                            peer.lane
-                                .push_control(fragments(answer_kind, &answer, cell));
+                            peer.lane.push_control(f);
                             peer.answered =
                                 Some((next, answer, Some(zeroize::Zeroizing::new(rev))));
                         }
@@ -2067,8 +2363,15 @@ mod forward_secrecy_tests {
     #[test]
     fn handshake_messages_fragment_and_reassemble() {
         let me = Initiator::new().unwrap();
-        let frags = fragments(OFFER, &me.offer, CELL);
+        let frags = fragments(OFFER, &me.offer, CELL).unwrap();
         assert!(frags.len() >= 2 && frags.iter().all(|f| f.len() + 2 <= CELL));
+        // The part/count fields are one byte each, so an oversized message must be
+        // refused rather than wrap and reassemble as garbage.
+        assert!(
+            fragments(OFFER, &vec![0u8; 256 * 64], 64 + 2 + FRAGMENT_HEADER).is_err(),
+            "more than 255 fragments must be refused"
+        );
+        assert!(fragments(OFFER, b"x", 2).is_err(), "a cell with no room must be refused");
         let mut a = Assembler::default();
         let mut got = None;
         for f in frags.iter().rev() {
@@ -2319,6 +2622,125 @@ mod forward_secrecy_tests {
         let (answer_v1, resp_v1) = respond(&key, &init_v1.offer).unwrap();
         let init_v1_keys = init_v1.finish(&key, &answer_v1).unwrap();
         assert_eq!(init_v1_keys, resp_v1);
+    }
+}
+
+#[cfg(all(test, feature = "hqc"))]
+mod three_family_tests {
+    use super::*;
+
+    fn psk() -> [u8; 32] {
+        [9u8; 32]
+    }
+
+    #[test]
+    fn link_v3_three_families_agree_and_bind_the_whole_transcript() {
+        let key = psk();
+        let init = InitiatorV3::new().unwrap();
+        assert_eq!(
+            init.offer.len(),
+            SESSION_ID + 32 + 1568 + hqc_kem::hqc256::PUBLIC_KEY_SIZE
+        );
+        let (answer, resp_keys) = respond_v3(&key, &init.offer).unwrap();
+        assert_eq!(
+            answer.len(),
+            SESSION_ID + 32 + 1568 + hqc_kem::hqc256::CIPHERTEXT_SIZE
+        );
+        let init_keys = init.finish(&key, &answer).unwrap();
+        assert_eq!(init_keys, resp_keys, "both ends must derive the same keys");
+        assert_ne!(init_keys.0, init_keys.1, "directions must differ");
+    }
+
+    #[test]
+    fn a_tampered_hqc_ciphertext_never_yields_the_responder_keys() {
+        // HQC's Fujisaki-Okamoto transform rejects implicitly: decapsulation returns a
+        // different secret rather than an error, so the test is that the keys diverge,
+        // not that it fails loudly.
+        let key = psk();
+        let init = InitiatorV3::new().unwrap();
+        let (mut answer, resp_keys) = respond_v3(&key, &init.offer).unwrap();
+        let last = answer.len() - 1;
+        answer[last] ^= 1;
+        let init_keys = init.finish(&key, &answer).unwrap();
+        assert_ne!(
+            init_keys, resp_keys,
+            "a flipped bit in the code-based leg must not still agree"
+        );
+    }
+
+    #[test]
+    fn the_hqc_secret_actually_reaches_the_kdf() {
+        // The third leg must change the output. If HQC were concatenated but never
+        // reached the KDF, every test above would still pass.
+        let key = psk();
+        let (offer, answer) = (b"offer".as_slice(), b"answer".as_slice());
+        let mut secrets = [7u8; 96];
+        let a = session_keys_v3(&key, offer, answer, &secrets).unwrap();
+        secrets[95] ^= 1; // the last byte of the HQC leg only
+        let b = session_keys_v3(&key, offer, answer, &secrets).unwrap();
+        assert_ne!(a, b, "changing only the HQC leg must change the keys");
+    }
+
+    #[test]
+    fn a_leg_cannot_be_dropped_or_the_ikm_reordered() {
+        let key = psk();
+        for short in [0usize, 32, 64, 95, 97, 128] {
+            assert!(
+                session_keys_v3(&key, b"o", b"a", &vec![1u8; short]).is_err(),
+                "{short} bytes of IKM is not three 32-byte legs"
+            );
+        }
+        // Reordering is detectable: the legs are positional, so a swap derives differently.
+        let mut forward = [0u8; 96];
+        forward[..32].fill(1);
+        forward[32..64].fill(2);
+        forward[64..].fill(3);
+        let mut swapped = [0u8; 96];
+        swapped[..32].fill(1);
+        swapped[32..64].fill(3);
+        swapped[64..].fill(2);
+        assert_ne!(
+            session_keys_v3(&key, b"o", b"a", &forward).unwrap(),
+            session_keys_v3(&key, b"o", b"a", &swapped).unwrap(),
+        );
+    }
+
+    #[test]
+    fn v3_is_domain_separated_from_v2() {
+        // The KDF labels run one ahead of the wire version, so v2 derives under
+        // .../link/v3/ and v3 under .../link/v4/. If those ever collided, the same
+        // transcript and secrets would derive the same keys under two protocols.
+        let key = psk();
+        let secrets = [5u8; 96];
+        assert_ne!(V3_LABEL, b"cypherpunk-vpn/link/v3/");
+        assert_ne!(
+            session_keys_v3(&key, b"o", b"a", &secrets).unwrap(),
+            session_keys_v2(&key, b"o", b"a", &secrets).unwrap(),
+            "v2 and v3 must not derive the same keys from the same inputs"
+        );
+    }
+
+    #[test]
+    fn this_build_offers_three_families_and_never_falls_back() {
+        let me = LinkInitiator::new().unwrap();
+        assert_eq!(me.kind(), OFFER_V3, "an hqc build must offer v3");
+        assert!(matches!(me, LinkInitiator::V3(_)), "and never a weaker suite");
+    }
+
+    #[test]
+    fn a_v3_offer_of_the_wrong_length_is_refused() {
+        let key = psk();
+        let init = InitiatorV3::new().unwrap();
+        for cut in [1usize, 100, hqc_kem::hqc256::PUBLIC_KEY_SIZE] {
+            let short = &init.offer[..init.offer.len() - cut];
+            assert!(
+                respond_v3(&key, short).is_err(),
+                "a v3 offer missing {cut} bytes must be refused, not answered"
+            );
+        }
+        let mut long = init.offer.clone();
+        long.push(0);
+        assert!(respond_v3(&key, &long).is_err(), "an overlong offer must be refused");
     }
 }
 

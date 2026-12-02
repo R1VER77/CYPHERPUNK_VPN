@@ -34,6 +34,18 @@ MODELS = {
         "no_reflection",
         "no_amplification",
     ],
+    # The three-family link (the `hqc` feature build). one_family_is_not_enough is the
+    # lemma the whole exercise is for: breaking every structured-lattice assumption at
+    # once still leaves the session key secret.
+    "formal/link/link_v3.spthy": [
+        "executable",
+        "session_key_secrecy_before_leak",
+        "psk_forward_secrecy",
+        "one_family_is_not_enough",
+        "handshake_binding",
+        "no_reflection",
+        "no_amplification",
+    ],
     "formal/kem_seal/kem_seal.spthy": ["executable", "hybrid_confidentiality", "context_binding"],
     "formal/ohttp/ohttp.spthy": ["executable", "request_secrecy", "response_secrecy", "response_binding"],
     "formal/credits/credits.spthy": ["executable", "no_double_spend", "issuer_only"],
@@ -145,6 +157,24 @@ MUTANTS = [
     (
         "formal/link/link.spthy",
         [("ka = h(<psk, gx^~y, ~m, 'AtoB', th>)", "ka = h(<psk, ~m, 'AtoB', th>)")],
+        "psk_forward_secrecy",
+    ),
+    # Three families: dropping ANY ONE of the three secrets must break the lemma that
+    # says all three are needed, and dropping the code-based one specifically must break
+    # the lemma that says lattices alone are survivable.
+    (
+        "formal/link/link_v3.spthy",
+        [("ka = h(<psk, gx^~y, ~m, ~q, 'AtoB', th>)", "ka = h(<psk, gx^~y, ~m, 'AtoB', th>)")],
+        "one_family_is_not_enough",
+    ),
+    (
+        "formal/link/link_v3.spthy",
+        [("ka = h(<psk, gx^~y, ~m, ~q, 'AtoB', th>)", "ka = h(<psk, gx^~y, ~q, 'AtoB', th>)")],
+        "psk_forward_secrecy",
+    ),
+    (
+        "formal/link/link_v3.spthy",
+        [("ka = h(<psk, gx^~y, ~m, ~q, 'AtoB', th>)", "ka = h(<psk, ~m, ~q, 'AtoB', th>)")],
         "psk_forward_secrecy",
     ),
     (
