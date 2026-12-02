@@ -331,9 +331,9 @@ async fn fetch(method: &str, url: &str, pq_only: bool) -> String {
             rustls::crypto::aws_lc_rs::kx_group::X25519,
         ];
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let name = rustls::pki_types::ServerName::try_from(host.clone())?;
         let mut tls =

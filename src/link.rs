@@ -759,7 +759,8 @@ impl InitiatorV3 {
         );
         offer.extend_from_slice(hqc_ek.as_ref());
         ensure!(
-            offer.len() == SESSION_ID + v3_sizes::X25519 + v3_sizes::MLKEM1024_EK + v3_sizes::HQC_EK,
+            offer.len()
+                == SESSION_ID + v3_sizes::X25519 + v3_sizes::MLKEM1024_EK + v3_sizes::HQC_EK,
             "v3 offer is the wrong length"
         );
         Ok(InitiatorV3 {
@@ -1548,7 +1549,8 @@ fn admit(
         let _ = peer.lane.rekey(*next, &key);
     }
     if o.control {
-        if let Some((kind @ (OFFER | OFFER_V2 | OFFER_V3), offer)) = peer.assembler.feed(&o.payload) {
+        if let Some((kind @ (OFFER | OFFER_V2 | OFFER_V3), offer)) = peer.assembler.feed(&o.payload)
+        {
             // Fail closed on the legacy suite: count the refusal and answer nothing, so a
             // peer cannot pick ML-KEM-768 + HKDF-SHA256 for us without the operator opting in.
             if kind == OFFER && !v1_responder_enabled() {
@@ -2371,7 +2373,10 @@ mod forward_secrecy_tests {
             fragments(OFFER, &vec![0u8; 256 * 64], 64 + 2 + FRAGMENT_HEADER).is_err(),
             "more than 255 fragments must be refused"
         );
-        assert!(fragments(OFFER, b"x", 2).is_err(), "a cell with no room must be refused");
+        assert!(
+            fragments(OFFER, b"x", 2).is_err(),
+            "a cell with no room must be refused"
+        );
         let mut a = Assembler::default();
         let mut got = None;
         for f in frags.iter().rev() {
@@ -2724,7 +2729,10 @@ mod three_family_tests {
     fn this_build_offers_three_families_and_never_falls_back() {
         let me = LinkInitiator::new().unwrap();
         assert_eq!(me.kind(), OFFER_V3, "an hqc build must offer v3");
-        assert!(matches!(me, LinkInitiator::V3(_)), "and never a weaker suite");
+        assert!(
+            matches!(me, LinkInitiator::V3(_)),
+            "and never a weaker suite"
+        );
     }
 
     #[test]
@@ -2740,7 +2748,10 @@ mod three_family_tests {
         }
         let mut long = init.offer.clone();
         long.push(0);
-        assert!(respond_v3(&key, &long).is_err(), "an overlong offer must be refused");
+        assert!(
+            respond_v3(&key, &long).is_err(),
+            "an overlong offer must be refused"
+        );
     }
 }
 
@@ -2768,8 +2779,20 @@ mod downgrade_tests {
 
     #[test]
     fn only_an_exact_one_re_enables_the_legacy_v1_responder() {
-        assert!(v1_responder_from(Some("1")), "the documented opt-in must work");
-        for off in [None, Some(""), Some("0"), Some("true"), Some("TRUE"), Some("yes"), Some(" 1"), Some("1 ")] {
+        assert!(
+            v1_responder_from(Some("1")),
+            "the documented opt-in must work"
+        );
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some(" 1"),
+            Some("1 "),
+        ] {
             assert!(
                 !v1_responder_from(off),
                 "{off:?} must not enable the weaker ML-KEM-768 suite: only an exact \"1\" does"
