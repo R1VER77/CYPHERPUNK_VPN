@@ -816,6 +816,23 @@ def kem_seal(recipient, plaintext, context):
     )
 
 
+def kem_seal_auto(recipient, plaintext, context):
+    """Seal to a hybrid public key of either generation, chosen by its length.
+
+    v1 (`KEM_PUBLIC`, 1,216 B) is X25519 + ML-KEM-768 under a single HKDF-SHA256; v2
+    (`KEM_V2_PUBLIC`, 1,656 B) is X25519 + X448 + ML-KEM-1024 under the dual-PRF
+    HKDF-SHA-512 XOR HKDF-SHA3-512. `kem_open` already reads both, so sealing is the half
+    that had no dispatcher: every caller sealed v1 regardless of what the recipient
+    offered, which meant a v2 enrollment key could never actually be used. Callers that
+    seal to a key they did not generate should use this rather than `kem_seal`.
+    """
+    if len(recipient) == KEM_V2_PUBLIC:
+        return kem_seal_v2(recipient, plaintext, context)
+    if len(recipient) == KEM_PUBLIC:
+        return kem_seal(recipient, plaintext, context)
+    raise ValueError("wrong recipient key")
+
+
 def kem_open(private, value, context):
     """Decrypt a hybrid envelope (schema=1 or schema=2) with the private key; fails closed on mismatch."""
     from cryptography.hazmat.primitives import serialization

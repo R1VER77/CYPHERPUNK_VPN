@@ -319,9 +319,18 @@ async fn fetch(method: &str, url: &str, pq_only: bool) -> String {
         let tcp = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr)).await??;
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
+        // SafeCurves only. The aws-lc-rs default group list offers SECP256R1 and
+        // SECP256R1MLKEM768, and AGENTS.md forbids new NIST P-256 dependencies -- an
+        // outbound fetch is still an offer we make. X25519 keeps sites without a
+        // post-quantum group reachable when `pq_only` is off.
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+            rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ];
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -329,19 +338,23 @@ async fn fetch(method: &str, url: &str, pq_only: bool) -> String {
         let name = rustls::pki_types::ServerName::try_from(host.clone())?;
         let mut tls =
             tokio::time::timeout(Duration::from_secs(15), connector.connect(name, tcp)).await??;
-        let hybrid = matches!(
+        // Post-quantum, which is not the same as hybrid: X25519MLKEM768 is both, while
+        // bare MLKEM768/MLKEM1024 have no classical leg at all. This gate asks only
+        // whether the site's key exchange resists a quantum adversary, so all three
+        // qualify. secp256r1MLKEM768 is absent because we no longer offer it, so it can
+        // never be the negotiated group.
+        let post_quantum = matches!(
             tls.get_ref()
                 .1
                 .negotiated_key_exchange_group()
                 .map(|g| g.name()),
             Some(
                 rustls::NamedGroup::X25519MLKEM768
-                    | rustls::NamedGroup::secp256r1MLKEM768
                     | rustls::NamedGroup::MLKEM768
                     | rustls::NamedGroup::MLKEM1024
             )
         );
-        if pq_only && !hybrid {
+        if pq_only && !post_quantum {
             return Ok("HTTP/1.1 526 Classical Key Exchange Refused\r\n\r\n".to_string());
         }
         let req = format!(

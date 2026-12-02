@@ -768,12 +768,12 @@ def _request_into(role, state, protect, vault, secret, meta, unlock_public=None)
         # The data key, wrapped to the operator's unlock key and bound to this server's
         # role and identities, travels in the public request: only the operator's
         # Nitrokey can unwrap it (docs/HARDWARE_BOUND_SESSIONS.md, servers without a TPM).
-        from keyguard import kem_seal, unlock_context
+        from keyguard import kem_seal_auto, unlock_context
 
         req["unlock"] = dict(
             schema=1,
             operator_unlock_sha256=hashlib.sha256(unlock_public).hexdigest(),
-            wrapped=kem_seal(unlock_public, secret, unlock_context(role, req["certificates"])),
+            wrapped=kem_seal_auto(unlock_public, secret, unlock_context(role, req["certificates"])),
         )
     put(state / "request.json", canonical(req))
     protection = dict(schema=1, mode=protect, vault=str(vault.resolve()) if vault else None)
@@ -1163,7 +1163,7 @@ def create(
         `rotate` = (min, max) seconds; the entry, your guard, never changes.
     front = "i2p": the client reaches the entry through I2P (`front_hops` hops each way;
         the entry's I2P router listens on `front_port`, random when None)."""
-    from keyguard import kem_seal
+    from keyguard import kem_seal_auto
 
     if hops not in CHAINS:
         raise ValueError("hops must be 1, 2 or 3")
@@ -1300,7 +1300,7 @@ def create(
                 core["alternates"] = out_eps[1:]
                 core["rotate_seconds"] = list(rotate)
             files["link.kem.json"] = canonical(
-                [kem_seal(base64.b64decode(req["kem_public"]), x, LINK_AAD + role.encode()) for x in outs + ins]
+                [kem_seal_auto(base64.b64decode(req["kem_public"]), x, LINK_AAD + role.encode()) for x in outs + ins]
             )
         for lane in lanes:
             peer_role, peer_lane = PEER[(role, lane)]
@@ -1336,7 +1336,9 @@ def create(
                 dict(schema=2, role=role, own_public_hex=req["wireguard_public_hex"], peer_public_hex=peer_public)
             )
             files["psk.kem.json"] = canonical(
-                kem_seal(base64.b64decode(req["kem_public"]), psk, b"cypherpunk-vpn/wireguard-psk/" + role.encode())
+                kem_seal_auto(
+                    base64.b64decode(req["kem_public"]), psk, b"cypherpunk-vpn/wireguard-psk/" + role.encode()
+                )
             )
             carrier = dict(
                 schema=2 if CLOAK else 1,
@@ -1645,7 +1647,7 @@ def mesh_verify_directory(bundle, operator_public):
 def mesh_bundles(root, mesh, signer, defense="strong", daily_mib=None, dns=None, cover_name=None, rate="metered"):
     """Operator: sign every hop and member bundle of the mesh plus its directory, in one
     signing operation. Every bundle changes (fresh PSKs), so every device re-enrolls."""
-    from keyguard import kem_seal
+    from keyguard import kem_seal_auto
 
     if not mesh["members"]:
         raise ValueError("no members admitted")
@@ -1741,7 +1743,10 @@ def mesh_bundles(root, mesh, signer, defense="strong", daily_mib=None, dns=None,
             keys = [pair_psk[(name, b)] for b in nexts] + [pair_psk[(a, name)] for a in prevs]
             if keys:
                 files["link.kem.json"] = canonical(
-                    [kem_seal(base64.b64decode(hop_req[name]["kem_public"]), x, LINK_AAD + role.encode()) for x in keys]
+                    [
+                        kem_seal_auto(base64.b64decode(hop_req[name]["kem_public"]), x, LINK_AAD + role.encode())
+                        for x in keys
+                    ]
                 )
         core[lane] = dict(
             ca=lane + "-ca.der",
@@ -1765,7 +1770,7 @@ def mesh_bundles(root, mesh, signer, defense="strong", daily_mib=None, dns=None,
             )
             files["psk-members.kem.json"] = canonical(
                 [
-                    kem_seal(
+                    kem_seal_auto(
                         base64.b64decode(hop_req[name]["kem_public"]),
                         psks[n],
                         b"cypherpunk-vpn/wireguard-psk/" + role.encode(),
@@ -1902,7 +1907,7 @@ def mesh_bundles(root, mesh, signer, defense="strong", daily_mib=None, dns=None,
             )
         )
         files["psk.kem.json"] = canonical(
-            kem_seal(
+            kem_seal_auto(
                 base64.b64decode(member_req[name]["kem_public"]), psks[name], b"cypherpunk-vpn/wireguard-psk/client"
             )
         )

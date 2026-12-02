@@ -5,7 +5,7 @@ ROADMAP section 6: "Complete the interface/curve inventory and versioned
 migration. Preserve current device keys, document compatibility dependencies
 and test the PQ property of each interface; do not silently reset hardware to
 satisfy a design mandate." The inventory itself landed
-(tools/curve_inventory.py); this module is the migration half - not a
+(the REGISTRY in tools/test_curve_inventory.py); this module is the migration half - not a
 deployment, a DRILL: the versioned procedure as an executable state machine
 whose invariants are tested against every migration the inventory records as
 open, so the day a real rotation runs, the procedure it follows is already
@@ -135,7 +135,7 @@ class Migration:
 
 def plan_from_inventory(inventory_row: dict) -> Migration:
     """Build the drill's Migration for one registry row of the inventory
-    (tools/curve_inventory.py REGISTRY), applying the no-downgrade rule to
+    (the REGISTRY in tools/test_curve_inventory.py), applying the no-downgrade rule to
     the row's own classification."""
     return Migration(
         interface=inventory_row["interface"],

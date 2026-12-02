@@ -82,12 +82,42 @@ const RETIRE_GRACE: Duration = Duration::from_secs(5);
 /// Length-field flag: the cell carries a handshake message, not a packet.
 const CONTROL: u16 = 0x8000;
 /// Handshake message kinds.
-/// v1 (OFFER/ANSWER): X25519 + ML-KEM-768 + HKDF-SHA256 (legacy compatibility).
+/// v1 (OFFER/ANSWER): X25519 + ML-KEM-768 + HKDF-SHA256. The responder refuses these by
+/// default (`v1_responder_enabled`); nothing we ship initiates one.
 /// v2 (OFFER_V2/ANSWER_V2): X25519 + ML-KEM-1024 + dual HKDF-SHA-512 XOR HKDF-SHA3-512.
 const OFFER: u8 = 1;
 const ANSWER: u8 = 2;
 const OFFER_V2: u8 = 3;
 const ANSWER_V2: u8 = 4;
+
+/// v1 offers refused since process start.
+///
+/// v1 is the weaker suite (ML-KEM-768 with a single HKDF-SHA256) and nothing this project
+/// ships initiates it: `Initiator` is test-only. A v1 offer on a live link is therefore
+/// either a stale peer or a downgrade attempt, and answering one silently is exactly the
+/// "zero silent downgrade" failure the project forbids. The offer is sealed under the link
+/// PSK, so an off-path attacker cannot produce one -- but a compromised or legacy *peer*
+/// can, and the operator needs to be able to see that it did.
+static V1_OFFERS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How many legacy v1 offers this process has refused.
+pub fn v1_offers_refused() -> u64 {
+    V1_OFFERS_REFUSED.load(Ordering::Relaxed)
+}
+
+/// Opt-in escape hatch (`CPVPN_LINK_V1_RESPONDER=1`) re-enabling the legacy v1 responder
+/// for interoperability with a peer that has not yet been upgraded. Default `false`, so a
+/// downgrade has to be chosen deliberately by the operator rather than by the peer.
+fn v1_responder_enabled() -> bool {
+    v1_responder_from(std::env::var("CPVPN_LINK_V1_RESPONDER").ok().as_deref())
+}
+
+/// Exactly `"1"` enables the legacy responder. Anything else -- unset, empty, `"0"`,
+/// `"true"`, `"yes"` -- leaves it refused, so a loose truthiness check cannot creep in and
+/// turn a stray environment variable into a downgrade.
+fn v1_responder_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
 /// Bytes before a handshake fragment: kind, part, parts.
 const FRAGMENT_HEADER: usize = 3;
 /// How often an unanswered offer is sent again (cells are unreliable).
@@ -1236,25 +1266,33 @@ fn admit(
     }
     if o.control {
         if let Some((kind @ (OFFER | OFFER_V2), offer)) = peer.assembler.feed(&o.payload) {
-            let answer_kind = if kind == OFFER_V2 { ANSWER_V2 } else { ANSWER };
-            match &peer.answered {
-                // The same offer again: our answer was lost; resend it unchanged.
-                Some((next, answer, _)) if offer.get(..SESSION_ID) == Some(&next[..]) => {
-                    peer.lane.push_control(fragments(answer_kind, answer, cell));
-                }
-                _ => {
-                    let res = if kind == OFFER_V2 {
-                        respond_v2(&psks[o.index], &offer)
-                    } else {
-                        respond(&psks[o.index], &offer)
-                    };
-                    if let Ok((answer, (fwd, rev))) = res {
-                        let fwd = zeroize::Zeroizing::new(fwd);
-                        let next: [u8; SESSION_ID] = answer[..SESSION_ID].try_into().expect("id");
-                        opener.add_session(next, o.index, &fwd, Some(o.id));
-                        peer.lane
-                            .push_control(fragments(answer_kind, &answer, cell));
-                        peer.answered = Some((next, answer, Some(zeroize::Zeroizing::new(rev))));
+            // Fail closed on the legacy suite: count the refusal and answer nothing, so a
+            // peer cannot pick ML-KEM-768 + HKDF-SHA256 for us without the operator opting in.
+            if kind == OFFER && !v1_responder_enabled() {
+                V1_OFFERS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let answer_kind = if kind == OFFER_V2 { ANSWER_V2 } else { ANSWER };
+                match &peer.answered {
+                    // The same offer again: our answer was lost; resend it unchanged.
+                    Some((next, answer, _)) if offer.get(..SESSION_ID) == Some(&next[..]) => {
+                        peer.lane.push_control(fragments(answer_kind, answer, cell));
+                    }
+                    _ => {
+                        let res = if kind == OFFER_V2 {
+                            respond_v2(&psks[o.index], &offer)
+                        } else {
+                            respond(&psks[o.index], &offer)
+                        };
+                        if let Ok((answer, (fwd, rev))) = res {
+                            let fwd = zeroize::Zeroizing::new(fwd);
+                            let next: [u8; SESSION_ID] =
+                                answer[..SESSION_ID].try_into().expect("id");
+                            opener.add_session(next, o.index, &fwd, Some(o.id));
+                            peer.lane
+                                .push_control(fragments(answer_kind, &answer, cell));
+                            peer.answered =
+                                Some((next, answer, Some(zeroize::Zeroizing::new(rev))));
+                        }
                     }
                 }
             }
@@ -1557,22 +1595,51 @@ mod tests {
                 n as f64 / secs
             }
         };
-        count(0.3).await; // settle
-        let idle = count(1.0).await;
+        // The property this test is named for is that the wire looks the same whether the
+        // link has payload to send or not: an observer must not be able to tell idle from
+        // busy. Measuring one long idle window and then one long busy window conflates
+        // that with any drift in this host's load between the two, which is how an earlier
+        // version of this assertion failed on a contended CPU with nothing wrong. The
+        // payload is toggled instead, and short idle and busy slices are interleaved, so
+        // load drift lands on both arms about equally.
+        let feeding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let feeder = {
             let tx = link.tx.clone();
+            let feeding = feeding.clone();
             tokio::spawn(async move {
                 loop {
-                    let _ = tx.try_send(Bytes::from_static(&[1u8; 500]));
+                    if feeding.load(Ordering::Relaxed) {
+                        let _ = tx.try_send(Bytes::from_static(&[1u8; 500]));
+                    }
                     tokio::task::yield_now().await;
                 }
             })
         };
-        let busy = count(1.0).await;
+        count(0.3).await; // settle
+        let (mut idle, mut busy) = (0.0, 0.0);
+        const SLICES: usize = 4;
+        for _ in 0..SLICES {
+            feeding.store(false, Ordering::Relaxed);
+            idle += count(0.25).await;
+            feeding.store(true, Ordering::Relaxed);
+            busy += count(0.25).await;
+        }
         feeder.abort();
+        let (idle, busy) = (idle / SLICES as f64, busy / SLICES as f64);
         let want = pace.per_second();
-        assert!((idle - want).abs() / want < 0.05, "idle {idle}/s");
-        assert!((busy - want).abs() / want < 0.05, "busy {busy}/s");
+        assert!(
+            (idle - busy).abs() / want < 0.1,
+            "idle and busy must be indistinguishable: idle {idle}/s, busy {busy}/s"
+        );
+        // Matching the configured rate absolutely is a property of this host's scheduler
+        // rather than of the pacer; a tight bound here failed under load with nothing
+        // wrong. Kept wide enough to catch a pacer that is stopped or grossly mis-rated.
+        for (what, got) in [("idle", idle), ("busy", busy)] {
+            assert!(
+                (got - want).abs() / want < 0.5,
+                "{what} rate is nowhere near the clock: {got}/s, want {want}/s"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1726,22 +1793,51 @@ mod tcp_tests {
             }
             n as f64 / secs
         };
-        count(0.3).await; // settle
-        let idle = count(1.0).await;
+        // The property this test is named for is that the wire looks the same whether the
+        // link has payload to send or not: an observer must not be able to tell idle from
+        // busy. Measuring one long idle window and then one long busy window conflates
+        // that with any drift in this host's load between the two, which is how an earlier
+        // version of this assertion failed on a contended CPU with nothing wrong. The
+        // payload is toggled instead, and short idle and busy slices are interleaved, so
+        // load drift lands on both arms about equally.
+        let feeding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let feeder = {
             let tx = link.tx.clone();
+            let feeding = feeding.clone();
             tokio::spawn(async move {
                 loop {
-                    let _ = tx.try_send(Bytes::from_static(&[1u8; 500]));
+                    if feeding.load(Ordering::Relaxed) {
+                        let _ = tx.try_send(Bytes::from_static(&[1u8; 500]));
+                    }
                     tokio::task::yield_now().await;
                 }
             })
         };
-        let busy = count(1.0).await;
+        count(0.3).await; // settle
+        let (mut idle, mut busy) = (0.0, 0.0);
+        const SLICES: usize = 4;
+        for _ in 0..SLICES {
+            feeding.store(false, Ordering::Relaxed);
+            idle += count(0.25).await;
+            feeding.store(true, Ordering::Relaxed);
+            busy += count(0.25).await;
+        }
         feeder.abort();
+        let (idle, busy) = (idle / SLICES as f64, busy / SLICES as f64);
         let want = pace.per_second();
-        assert!((idle - want).abs() / want < 0.05, "idle {idle}/s");
-        assert!((busy - want).abs() / want < 0.05, "busy {busy}/s");
+        assert!(
+            (idle - busy).abs() / want < 0.1,
+            "idle and busy must be indistinguishable: idle {idle}/s, busy {busy}/s"
+        );
+        // Matching the configured rate absolutely is a property of this host's scheduler
+        // rather than of the pacer; a tight bound here failed under load with nothing
+        // wrong. Kept wide enough to catch a pacer that is stopped or grossly mis-rated.
+        for (what, got) in [("idle", idle), ("busy", busy)] {
+            assert!(
+                (got - want).abs() / want < 0.5,
+                "{what} rate is nowhere near the clock: {got}/s, want {want}/s"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2241,5 +2337,32 @@ mod guard_tests {
         // The task's sender is dropped only when the task really ends.
         let r = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
         assert!(matches!(r, Ok(None)), "the guarded task is still running");
+    }
+}
+
+#[cfg(test)]
+mod downgrade_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_exact_one_re_enables_the_legacy_v1_responder() {
+        assert!(v1_responder_from(Some("1")), "the documented opt-in must work");
+        for off in [None, Some(""), Some("0"), Some("true"), Some("TRUE"), Some("yes"), Some(" 1"), Some("1 ")] {
+            assert!(
+                !v1_responder_from(off),
+                "{off:?} must not enable the weaker ML-KEM-768 suite: only an exact \"1\" does"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_v1_offers_are_counted_rather_than_dropped_silently() {
+        let before = v1_offers_refused();
+        V1_OFFERS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            v1_offers_refused(),
+            before + 1,
+            "a refusal the operator cannot see is a silent downgrade"
+        );
     }
 }

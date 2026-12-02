@@ -139,23 +139,56 @@ def scan_tree(root: Path = None) -> dict:
 REGISTRY = [
     {
         "interface": "paced link (client<->relay<->exit, src/link.rs)",
-        "primitives": ["X25519", "ML-KEM-768", "ChaCha20-Poly1305", "HKDF", "SHA-256"],
+        "primitives": [
+            "X25519",
+            "ML-KEM-1024",
+            "ML-KEM-768",
+            "ChaCha20-Poly1305",
+            "HKDF",
+            "SHA-512",
+            "SHA-3/SHAKE",
+            "SHA-256",
+        ],
         "classification": "hybrid",
-        "classical_half": "X25519 ECDH in every handshake",
-        "pq_half": "ML-KEM-768 encapsulation alongside; combined via HKDF",
+        "classical_half": "ephemeral X25519 ECDH in every handshake",
+        "pq_half": (
+            "v2 (the default initiator): ML-KEM-1024 encapsulation alongside, combined by the dual-PRF "
+            "HKDF-SHA-512 XOR HKDF-SHA3-512 over a 128-byte dual transcript; v1 (responder-only, kept for "
+            "compatibility): ML-KEM-768 with HKDF-SHA256"
+        ),
         "hardware": "none (link keys are session keys, sealed at rest by keyguard)",
-        "pq_test": "tools/test_units.py link vectors + formal/ link model lemmas",
-        "migration": "landed hybrid; classical half removable only with a versioned protocol bump",
+        "pq_test": (
+            "link_v2_mlkem1024_dual_hkdf_agrees_binds_transcript_and_keeps_v1_compat + formal/ link model lemmas"
+        ),
+        "migration": (
+            "open: hybrid landed at v2, but the post-quantum leg is a single algebraic family (X25519 is not "
+            "a post-quantum leg, so a quantum adversary faces lattices alone). A second PQ KEM family is "
+            "being added behind the OFFER/ANSWER version byte, which makes it a wire-compatible change. "
+            "See PQ_LATTICE_RISK_20261201.md and DECISIONS.md D022"
+        ),
     },
     {
         "interface": "cloak (HTTP/3 QUIC camouflage, src/cloak.rs)",
-        "primitives": ["TLS-exporter", "X25519", "SHA-256"],
-        "classification": "classical",
-        "classical_half": "the outer TLS 1.3 QUIC handshake is TLS's own (X25519); the tunnel key binding uses the exporter",
-        "pq_half": "none on the outer layer (TLS 1.3 key share as deployed is classical)",
+        "primitives": ["TLS-exporter", "X25519", "ML-KEM-768", "SHA-256"],
+        "classification": "hybrid",
+        "classical_half": "the X25519 half of the outer TLS 1.3 X25519MLKEM768 key share",
+        "pq_half": (
+            "the ML-KEM-768 half of that same key share. No tunnel is established unless the negotiated "
+            "group IS X25519MLKEM768, and the v2 role proof is a symmetric HMAC over the resulting hybrid "
+            "TLS exporter"
+        ),
         "hardware": "none",
-        "pq_test": "honest gap: the OUTER camouflage layer cannot be PQ without a PQ-TLS deployment (roadmap records this, not hides it)",
-        "migration": "open: follows the PQ-TLS (X25519MLKEM768 key share) rollout in the QUIC stack; the inner layers are already hybrid",
+        "pq_test": (
+            "src/cloak.rs ensure! sites (QUIC `quic_hybrid`, TCP/TLS `tls_hybrid`) "
+            "+ a_classical_key_exchange_never_becomes_a_tunnel (a classical client gets the decoy, never a tunnel)"
+        ),
+        "migration": (
+            "open: CORRECTED 2026-12-01 - this row recorded the outer layer as classical with 'none' for its "
+            "PQ half, which the enforcement sites flatly contradict; the outer layer has been hybrid and "
+            "fail-closed. What remains open is the same single-family gap as the paced link: the PQ leg is "
+            "lattice-only. The group is pinned by name, so changing it is a versioned protocol change. "
+            "See PQ_LATTICE_RISK_20261201.md and DECISIONS.md D022"
+        ),
     },
     {
         "interface": "mesh identity (!xxxxxxxx member IDs, src/mesh/identity.rs)",
@@ -169,13 +202,24 @@ REGISTRY = [
     },
     {
         "interface": "keyguard hybrid sealing (tools/keyguard.py)",
-        "primitives": ["X25519", "ML-KEM-768", "AES-GCM", "HKDF", "SHA-256"],
+        "primitives": ["X25519", "ML-KEM-1024", "ML-KEM-768", "AES-GCM", "HKDF", "SHA-512", "SHA-3/SHAKE", "SHA-256"],
         "classification": "hybrid",
-        "classical_half": "X25519 recipient half",
-        "pq_half": "ML-KEM-768 sender half; both KEMs' shared secrets combined into the AES-GCM key via HKDF",
+        "classical_half": "X25519 recipient half (v2 adds X448 alongside it)",
+        "pq_half": (
+            "v1 (schema=1): ML-KEM-768 sender half, both shared secrets combined into the AES-GCM key by "
+            "HKDF-SHA256. v2 (schema=2): X25519 + X448 + ML-KEM-1024 under the dual-PRF HKDF-SHA-512 XOR "
+            "HKDF-SHA3-512. kem_open reads both; kem_seal_auto seals to whichever the recipient offered"
+        ),
         "hardware": "the sealing key unseals via the hardware key (FIDO2 hmac-secret / TPM2); ciphertexts on disk depend on the device's continued function",
-        "pq_test": "tools/test_keyguard.py (context-binding refusal, KDF format) + formal kem_seal model vectors",
-        "migration": "landed hybrid; the formal-model vectors pin the format",
+        "pq_test": "tools/test_keyguard.py (KemSealDispatch, context-binding refusal, KDF format) + formal kem_seal model vectors",
+        "migration": (
+            "open: at the DUAL stage of the staged migration in tools/curve_rotation.py. Reading and "
+            "sealing both generations landed 2026-12-01, which had to precede issuing any v2 key. The "
+            "CUTOVER - generating v2 keypairs at enrollment - is blocked on tools/padbook.py: its "
+            "seal_opaque envelope is Elligator over X25519 plus ML-KEM-768 specifically, and X448 has no "
+            "Elligator map here, so a v2 enrollment key would have no opaque form. Resolve that before "
+            "switching kem_keypair() at the three generation sites in tools/managed_profile.py"
+        ),
     },
     {
         "interface": "CTAP2 session auth (src/session_auth.rs)",
@@ -439,8 +483,17 @@ class InterfaceInventoryTests(unittest.TestCase):
 
     def test_open_migrations_are_visible(self):
         summary = build_inventory()["summary"]
+        # Until 2026-12-01 this asserted the cloak was open because its outer layer was
+        # recorded as classical. It never was: src/cloak.rs refuses a tunnel whose negotiated
+        # group is not X25519MLKEM768. The row is open for the reason the whole data plane is
+        # open - one post-quantum family - so that is what must stay visible.
         self.assertTrue(
-            any("cloak" in i for i in summary["open_migrations"]), "the cloak outer-layer PQ gap must be listed as open"
+            any("cloak" in i for i in summary["open_migrations"]),
+            "the cloak's single-PQ-family gap must be listed as open",
+        )
+        self.assertTrue(
+            any("paced link" in i for i in summary["open_migrations"]),
+            "the paced link's single-PQ-family gap must be listed as open",
         )
         self.assertTrue(
             any("credits" in i or "voucher" in i for i in summary["open_migrations"]),

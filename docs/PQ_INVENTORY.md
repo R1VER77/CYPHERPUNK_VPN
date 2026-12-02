@@ -20,6 +20,11 @@ use P-256 and need their own compatibility transition under the new policy.
 Keep current credentials intact while designing a versioned compatible transition;
 the existing physical setup results do not establish an all-interface PQ claim.
 
+Lattice-family concentration risk, and why the diversity target is not met on the data
+plane, are assessed separately in [PQ_LATTICE_RISK_20261201.md](PQ_LATTICE_RISK_20261201.md)
+following the 30 November 2026 Module-LWE results. Nothing in that review changes the claim
+below.
+
 ## The claim
 
 **Every layer cypherpunk_vpn encrypts, authenticates or terminates uses hybrid post-quantum

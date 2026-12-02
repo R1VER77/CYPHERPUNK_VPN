@@ -129,7 +129,7 @@ def check_operator(ctx):
     KEM public key length (X25519 + ML-KEM-768, keyguard.KEM_PUBLIC).
     Production creates it on the security key (one PIN + touch); the
     public half is exported to the vault. This check only reads."""
-    from keyguard import KEM_PUBLIC
+    from keyguard import KEM_PUBLIC, KEM_V2_PUBLIC
 
     try:
         raw = _operator_unlock(ctx["vault"])
@@ -141,11 +141,14 @@ def check_operator(ctx):
             "Create the operator keys on your security key, then export the unlock public key.",
             dict(unlock_present=False),
         )
-    if len(raw) != KEM_PUBLIC:
+    # Either hybrid generation is well-formed: v1 (X25519 + ML-KEM-768) or v2
+    # (X25519 + X448 + ML-KEM-1024). Accepting v2 here has to land before any v2 key is
+    # ever issued, or the first one would be refused by this check.
+    if len(raw) not in (KEM_PUBLIC, KEM_V2_PUBLIC):
         return Result(
             "blocked",
             "The operator unlock key file has the wrong length; recreate it on the security key.",
-            dict(unlock_present=True, unlock_bytes=len(raw), expected=KEM_PUBLIC),
+            dict(unlock_present=True, unlock_bytes=len(raw), expected=[KEM_PUBLIC, KEM_V2_PUBLIC]),
         )
     return Result(
         "complete",

@@ -4,6 +4,85 @@ User-visible changes per release, newest first. Defects that affected security, 
 availability or a published claim are in [docs/INCIDENTS.md](docs/INCIDENTS.md). Every
 measured figure in the docs names the version it was measured on.
 
+## Unreleased
+
+- **Post-quantum family diversity.** Anthropic published a galactic quasi-polynomial
+  quantum algorithm for search Module-LWE on 30 November 2026. It breaks nothing deployed:
+  the result is asymptotic in the ring degree, where ML-KEM and ML-DSA fix the degree at
+  256 and scale by rank instead, and the cost against the smallest parameter sets is far
+  above 2^1000 quantum operations. No key is at risk and no parameter changed. What it does
+  expose is that every post-quantum leg in the product rests on one algebraic family, which
+  is now recorded with its trigger conditions in
+  [the lattice risk review](docs/PQ_LATTICE_RISK_20261201.md) and
+  [D022](docs/DECISIONS.md). A second, code-based family is being added above QUIC, because
+  rustls offers no SafeCurves ML-KEM-1024 hybrid and no external-PSK API.
+- **The paced link no longer answers its own legacy handshake on request.** A peer could
+  ask for v1 (ML-KEM-768 with a single HKDF-SHA256) instead of v2 (ML-KEM-1024 with the
+  dual-PRF KDF) and get it, with nothing counted and nothing logged, although nothing this
+  project ships ever sends a v1 offer. v1 is now refused unless an operator sets
+  `CPVPN_LINK_V1_RESPONDER=1`, and refusals are counted so a stale or hostile peer is
+  visible.
+- The experimental mix-node's website fetcher used the unrestricted default key-exchange
+  list, so it offered NIST P-256 and `SECP256R1MLKEM768` to the sites it fetched. It now
+  offers SafeCurves groups only. A new gate (`tools/test_p256_gate.py`) holds every
+  production P-256 site to a reasoned allow-list, so the next one cannot arrive unnoticed.
+- Enrollment now seals to whichever hybrid generation the recipient's key is, instead of
+  always using the older one. The triple-family envelope (X25519 + X448 + ML-KEM-1024 under
+  the dual-PRF KDF) had been implemented and tested for weeks but could never be used,
+  because every sealing call ignored what the recipient offered.
+- **Corrected two interface-inventory rows that misreported the shipped cryptography**: the
+  cloak was recorded as having a classical outer layer with no post-quantum half, when it
+  has refused to build a tunnel over anything but `X25519MLKEM768` for some time, and the
+  paced link was still described as ML-KEM-768 with HKDF after v2 moved it to ML-KEM-1024
+  with the dual-PRF KDF. A passing test asserted the first error, so nothing caught it.
+- **Three protection modes, chosen once and then enforced.** `cypherpunk security-level`
+  offers **Basic** (no dongle: identities sealed in a passphrase `scrypt` + `AES-256-GCM`
+  vault, unsealed only inside a short-lived signer), **Advanced** (a Nitrokey 3 or FIDO2
+  `hmac-secret` key, PIN + touch, at least two hops) and **Cypherpunk** (hardware key plus
+  VM isolation, with bounded custom variations that cannot fall below the Advanced floor
+  and warn whenever they fall below Cypherpunk maximum). Selecting a mode is checked at
+  every connect: the signer binding must match this device's key protection, the hop count
+  is checked against the operator-signed profile, and a corrupt or hand-edited policy
+  refuses the connection instead of falling back to the defaults it was written to
+  override. The app and the CLI now agree on which mode is in force, and each layer says
+  whether it is applied, checked against the signed profile, or only recorded.
+- The desktop app refuses to save a relaxed Cypherpunk configuration unless its warnings
+  are acknowledged, and so does every other path to the same setting.
+- A protection mode saved while a security key was attached is no longer reported as the
+  current protection once the key is gone; the app says what is missing.
+- **Website-fingerprinting defense.** On the experimental kernel `SO_TXTIME` wire clock,
+  the residual upstream fingerprinting signal is gone: k-FP accuracy on 20 real sites
+  fell from 10.4% to **5.0%**, which is chance, against a 99.2% undefended control
+  ([evidence](docs/evidence/WF_REPLICATION_WIRECLOCK_20261129.json),
+  [analysis](docs/WF_REPLICATION.md)). **Page loads got worse in the same run** — 227 and
+  228 of 240 against 240 of 240 undefended — so the acceptance gate has not passed and
+  the wire clock stays opt-in and off by default. The cause is session rotation tearing
+  down established connections; rotation events now carry timestamps so the next
+  measurement can show it directly rather than inferring it.
+- The wire clock refuses a jitter amplitude below its compiled-in floor instead of
+  accepting `0` from the environment and silently running with no jitter at all.
+- Timing jitter and exit rotation now fail closed if the OS random generator fails. Both
+  previously discarded the error; the jitter path would then have replayed already-sent
+  bytes as a repeating sequence.
+- **Corrected published claims** ([incidents](docs/INCIDENTS.md)):
+  - the README and roadmap showed only the most favourable fingerprinting result; both
+    the 28 November run that found a significant signal and the 29 November run above are
+    now recorded;
+  - the audit dossier said "6/6 + 6/6" for the shared-access timing trials; the full
+    ledger is **6 trials, 2 passing**, and `mix_qualification.py` now records which
+    attempts a qualification used and which it left out;
+  - the authenticated-time option (RFC 8915 NTS) was offered in the protection-mode
+    settings and is not implemented anywhere; it has been removed rather than relabelled.
+    DNS privacy (multiple pinned PQ DoT upstreams) is unaffected;
+  - "unconditional" blinding is now described as what it is;
+  - `tools/audit_verify.sh` printed "AUDIT VERIFICATION COMPLETE" and exited 0 while
+    silently skipping every live proof it could not run. It now names each skip and fails.
+- The vault-VM lab now proves what it claims: the signer runs in a separate process with
+  a passphrase passed over a file descriptor, and namespace containment is verified
+  instead of asserted.
+- Shared access remains **disabled**: it needs independent external review and
+  independent third-party operators, neither of which exists yet.
+
 ## v0.11.1
 
 - Added a searchable command menu and a direct kill-switch recovery action.

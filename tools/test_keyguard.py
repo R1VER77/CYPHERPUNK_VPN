@@ -482,3 +482,53 @@ class OpenDevices(unittest.TestCase):
 
         with self.assertRaises(ConnectionFailure):
             self.run_open([["stray"]] * 5)
+
+
+class KemSealDispatch(unittest.TestCase):
+    """`kem_seal_auto` seals to whichever hybrid generation the recipient offered.
+
+    Before 2026-12-01 every caller in tools/managed_profile.py called `kem_seal`
+    unconditionally, so the v2 triple-KEX (X25519 + X448 + ML-KEM-1024 under the dual-PRF
+    KDF) could never be exercised even by a peer that offered a v2 key: it would simply be
+    refused for having the wrong length.
+    """
+
+    def test_a_v1_recipient_still_gets_a_v1_envelope(self):
+        import keyguard
+
+        private, public = keyguard.kem_keypair()
+        self.assertEqual(len(public), keyguard.KEM_PUBLIC)
+        sealed = keyguard.kem_seal_auto(public, b"payload", b"ctx")
+        self.assertEqual(sealed["schema"], 1)
+        self.assertEqual(keyguard.kem_open(private, sealed, b"ctx"), b"payload")
+
+    def test_a_v2_recipient_gets_a_v2_envelope_and_round_trips(self):
+        import keyguard
+
+        private, public = keyguard.kem_keypair_v2()
+        self.assertEqual(len(public), keyguard.KEM_V2_PUBLIC)
+        sealed = keyguard.kem_seal_auto(public, b"payload", b"ctx")
+        self.assertEqual(sealed["schema"], 2, "a v2 recipient must not be downgraded to the v1 envelope")
+        self.assertIn("ephemeral_x448", sealed)
+        self.assertEqual(keyguard.kem_open(private, sealed, b"ctx"), b"payload")
+
+    def test_the_two_generations_have_distinguishable_lengths(self):
+        """The dispatch is by length, so the lengths must not collide."""
+        import keyguard
+
+        self.assertNotEqual(keyguard.KEM_PUBLIC, keyguard.KEM_V2_PUBLIC)
+
+    def test_an_unknown_recipient_length_fails_closed(self):
+        import keyguard
+
+        for bad in (b"", os.urandom(32), os.urandom(keyguard.KEM_PUBLIC - 1), os.urandom(keyguard.KEM_V2_PUBLIC + 1)):
+            with self.assertRaises(ValueError):
+                keyguard.kem_seal_auto(bad, b"payload", b"ctx")
+
+    def test_the_context_still_binds_under_v2(self):
+        import keyguard
+
+        private, public = keyguard.kem_keypair_v2()
+        sealed = keyguard.kem_seal_auto(public, b"payload", b"ctx")
+        with self.assertRaises(Exception):
+            keyguard.kem_open(private, sealed, b"other context")
