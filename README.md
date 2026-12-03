@@ -8,7 +8,7 @@
 
 # cypherpunk_vpn — managed Linux client
 
-**White paper** · [PDF](docs/WHITEPAPER.pdf) · [Read on GitHub](docs/WHITEPAPER.md)
+**White paper, expanded edition** · [PDF](docs/WHITEPAPER.pdf) · [Read on GitHub](docs/WHITEPAPER.md)
 
 A Rust VPN data plane with signed enrollment, hardware-bound sessions, automatic networking, a persistent kill switch, DNS isolation, real GotaTun/Maybenot DAITA on your link to the first hop and paced, encrypted constant-rate links (over UDP or TCP) between every pair of servers behind it, and the original two hybrid post-quantum QUIC layers. The cloud relay never holds the inner tunnel keys. No existing VPN is automatically replaced during build or installation.
 
@@ -541,7 +541,7 @@ Regenerate the A4 PDF from the repository root with Docker.
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" --network none \
-  -e HOME=/tmp -e SOURCE_DATE_EPOCH=1796179488 -v "$PWD:/data" -w /data \
+  -e HOME=/tmp -e SOURCE_DATE_EPOCH=1796256000 -v "$PWD:/data" -w /data \
   pandoc/latex@sha256:dd0dd153f681ec264094c04011e34459e8de61fe95712020ab4dfbff1117b015 \
   --from=markdown --pdf-engine=lualatex --template=docs/whitepaper-layout.tex \
   docs/WHITEPAPER.md -o docs/WHITEPAPER.pdf
