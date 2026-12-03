@@ -96,6 +96,33 @@ private vulnerability reporting (see [SECURITY.md](../SECURITY.md)).
 
 ## Fixed
 
+### A pad-gate test required the Nitrokey, so CI was red and hid a second failure (2-3 Dec 2026)
+- **What:** `test_a_raw_source_without_its_recorder_is_refused` in
+  `tools/test_pad_entropy_gate.py` called `padbook.contribution_bytes(32, raw=..., recorder=None)`
+  with no stubs. `contribution_bytes` draws the kernel and Nitrokey legs *before* it validates the
+  recorder (`tools/padbook.py:341-344`), so on a machine with no token `nitropy_path` raises
+  `RuntimeError` first and the test never reaches the `ValueError` it asserts. It passed on the
+  development machine, which has a Nitrokey 3 and `nitropy`, and failed everywhere else.
+- **Effect:** three `verify` jobs red on `main` from 2 December -- `local-protocol-proof`,
+  `python310-compat` and `aarch64` -- all three on this single test. Because the step that runs the
+  Python suite sits *before* the `Known dependency vulnerabilities` step in
+  `local-protocol-proof`, `cargo audit` never ran, and the RUSTSEC-2026-0620 finding was therefore
+  masked rather than reported by CI. The advisory was diagnosed from a local `cargo audit` instead,
+  and triaging it was briefly misattributed to this job's failure.
+- **Not affected:** nothing shipped, no claim about the pad generator, and no other test. The
+  sibling tests in the same file already stubbed both legs; this was the one that did not. The
+  entropy discipline the gate exists to pin was never weakened -- the test asserted the right
+  thing, it just could not reach the assertion without hardware.
+- **Fix:** the test stubs `getrandom` and `nitrokey` like its siblings, with a comment naming the
+  draw-before-validate ordering so the reason is not lost. Verified by running the suite with
+  `nitropy` absent from `PATH`: the pre-fix test reproduces CI's exact `RuntimeError` and the
+  fixed one passes.
+- **Lesson recorded:** a test that touches the security key passes on the one machine that has
+  one. `padbook`'s hardware entry points must be stubbed in unit tests, and a green local suite is
+  not evidence that CI is green.
+- **Status:** fixed.
+
+
 ### `curve25519-dalek` AVX-512 arithmetic advisory; not exploitable here, upgraded rather than suppressed (found 2 Dec 2026)
 - **What:** RUSTSEC-2026-0620, published 29 November 2026. `F51x4Unreduced::negate_lazy` in
   curve25519-dalek's AVX-512 backend adds a 16p bias that underflows for limbs above 2^55,

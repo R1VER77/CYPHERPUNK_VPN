@@ -100,8 +100,20 @@ class TheRawLegIsActuallyMixedIn(unittest.TestCase):
 
     def test_a_raw_source_without_its_recorder_is_refused(self):
         # Fail closed: a raw claim with no recorder has no assessment behind it.
+        #
+        # The kernel and Nitrokey legs are stubbed because `contribution_bytes` draws them
+        # before it validates the recorder (padbook.py:341-344). Without the stubs the
+        # Nitrokey leg runs first and `nitropy_path` raises RuntimeError on any machine
+        # with no token attached, so the test would assert nothing about the refusal and
+        # would fail wherever the hardware is absent -- as it did in CI.
         with self.assertRaises(ValueError):
-            padbook.contribution_bytes(32, raw=_raw(), recorder=None)
+            padbook.contribution_bytes(
+                32,
+                raw=_raw(),
+                recorder=None,
+                getrandom=lambda k: bytes(k),
+                nitrokey=lambda k, _nitropy=None: bytes(k),
+            )
 
     def test_the_kernel_leg_is_drawn_through_getrandom(self):
         # The standing rule is that all randomness comes from getrandom(2); padbook must
