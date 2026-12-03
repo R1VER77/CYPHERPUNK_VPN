@@ -96,6 +96,40 @@ private vulnerability reporting (see [SECURITY.md](../SECURITY.md)).
 
 ## Fixed
 
+### `curve25519-dalek` AVX-512 arithmetic advisory; not exploitable here, upgraded rather than suppressed (found 2 Dec 2026)
+- **What:** RUSTSEC-2026-0620, published 29 November 2026. `F51x4Unreduced::negate_lazy` in
+  curve25519-dalek's AVX-512 backend adds a 16p bias that underflows for limbs above 2^55,
+  corrupting Edwards and Ristretto scalar multiplication on attacker-chosen points. The tree
+  locked `curve25519-dalek 4.1.3`, inside the affected range, so CI's `cargo audit` step in
+  `local-protocol-proof` failed on every branch.
+- **Not affected, and this is the whole exposure argument:** the advisory states that
+  "x25519-dalek (x-only multiplication) is unaffected", and `x25519-dalek` was this tree's
+  **only** consumer of curve25519-dalek, reached from `cpvpn-mix-lane` and vendored `gotatun`.
+  No `ed25519-dalek` is present anywhere in the lock file, so the one case the advisory leaves
+  open -- a valid signature under an attacker-chosen public key verifying as invalid -- could
+  not arise. Secondary and weaker: for 4.0.0 to 4.1.3 the AVX-512 backend requires a nightly
+  build on AVX-512 hardware, and the workspace pins stable 1.95.0 with no RUSTFLAGS, no backend
+  cfg and no `target-cpu=native`. No key, session or recorded measurement is affected.
+- **Why it was fixed anyway:** `cargo audit` matches crate and version, not reachability, so the
+  gate fails on a tree the advisory itself exempts. The alternative was an `audit.toml`
+  suppression, which would have left an unpatched curve library in place and made a green badge
+  depend on prose. The upgrade was taken instead.
+- **Fix:** `x25519-dalek 2.0.1 -> 3.0.0`, which requires `curve25519-dalek ^5.0.0` and resolves
+  to the patched 5.1.0 (`fiat-crypto 0.2.9 -> 0.3.0` follows). `cargo audit` exits 0, with only
+  the two pre-existing allowed warnings (`bincode` and `pin-project-lite`, both unmaintained
+  notices). `x25519()`'s signature is unchanged, so `cpvpn-mix-lane` needed no code change and
+  its byte-identical KAT vectors still pass.
+- **A rule tightened in passing:** x25519-dalek 3.0.0 replaced `random_from_rng(rng)` with a
+  `getrandom`-backed `random()`. The WireGuard handshake's ephemeral secret and gotatun's static
+  secrets are now drawn from `getrandom(2)` directly rather than through a `rand_core::OsRng`
+  wrapper, which is the project's standing randomness rule. This removed gotatun's `rand_core`
+  dependency outright instead of carrying the 0.6 to 0.10 trait break through 14 call sites.
+- **Gate:** `tools/test_dalek_advisory_gate.py` pins the patched floor, that x25519-dalek stays
+  the sole consumer, that no `ed25519-dalek` appears, and that no secret is generated from a
+  passed-in RNG. 10 tests, each validated by a mutant (6 mutants, all caught).
+- **Status:** fixed.
+
+
 ### The app still polled the security key every 2 seconds; key operations failed while it was open (23 Nov 2026, before release)
 - **What:** the controller's key-probe cache (added 22 Nov) re-probed the key on every
   setup refresh after all.

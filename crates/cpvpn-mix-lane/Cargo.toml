@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 ml-kem = { version = "=0.2.3", features = ["deterministic", "zeroize"] }
-x25519-dalek = "=2.0.1"
+x25519-dalek = "=3.0.0"
 chacha20poly1305 = "=0.10.1"
 chacha20 = "=0.9.1"
 blake3 = "=1.8.7"

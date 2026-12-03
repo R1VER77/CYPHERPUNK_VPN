@@ -2,7 +2,7 @@
 
 Original application/controller files are Apache-2.0. No VP.NET implementation was copied or translated; prior inspection means this is not a clean-room representation or a legal-clearance claim.
 
-GotaTun 0.10.2 is used unmodified through its public API for WireGuard and actual DAITA integration. It is MPL-2.0; the license and exact source revision are in `third_party/`. Maybenot 2.2.2 and maybenot-machines 1.0.1 provide public research defense machines under MIT/Apache-2.0. Dependency licenses remain applicable to those components; our license does not replace theirs.
+GotaTun 0.10.2 is vendored as a fork in `vendor/gotatun` for WireGuard and actual DAITA integration, and it carries local patches: `third_party/SOURCES.json` marks it `"modified": true` and names what they change. It is MPL-2.0; the license and exact upstream revision are in `third_party/`. Maybenot 2.2.2 and maybenot-machines 1.0.1 provide public research defense machines under MIT/Apache-2.0. Dependency licenses remain applicable to those components; our license does not replace theirs.
 
 The Maybenot paper describes its lineage as an evolution of Tor's Circuit Padding Framework. Mullvad and Karlstad University developed DAITA around Maybenot and integrated it into their VPN stack. This project reuses the published framework/implementation and public machines, not a claimed copy of Mullvad's private current production machine set.
 

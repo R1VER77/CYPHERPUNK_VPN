@@ -32,7 +32,8 @@ PYTHONPATH="$ROOT/tools" "$PYTHON" -m unittest \
   test_names \
   test_whitepaper_claims \
   test_controller_json \
-  test_server_fees
+  test_server_fees \
+  test_dalek_advisory_gate
 "$PYTHON" -m unittest discover -s research/shared-access -p 'test_*.py'
 
 # An auditor reads the final line as the verdict, so every step that did not run has to

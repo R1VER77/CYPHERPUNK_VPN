@@ -160,10 +160,6 @@ version = "0.9.2"
 [dependencies.rand_chacha]
 version = "0.9.0"
 
-[dependencies.rand_core]
-version = "0.6.4"
-features = ["getrandom"]
-
 [dependencies.ring]
 version = "0.17.14"
 optional = true
@@ -203,8 +199,9 @@ default-features = false
 version = "0.21.0"
 
 [dependencies.x25519-dalek]
-version = "2.0.1"
+version = "3.0.0"
 features = [
+    "getrandom",
     "reusable_secrets",
     "static_secrets",
 ]

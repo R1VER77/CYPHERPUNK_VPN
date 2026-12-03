@@ -6,6 +6,17 @@ measured figure in the docs names the version it was measured on.
 
 ## Unreleased
 
+- **The curve25519 library is on its patched release.** RUSTSEC-2026-0620 reported an
+  arithmetic bug in `curve25519-dalek`'s AVX-512 backend that corrupts scalar multiplication
+  on attacker-chosen points. This product was not exploitable: the advisory exempts
+  `x25519-dalek`'s x-only multiplication, which was the tree's only consumer, and no
+  `ed25519-dalek` is present. `cargo audit` matches versions rather than reachability, so the
+  choice was a suppression or the upgrade, and the upgrade was taken -- `x25519-dalek` 3.0.0
+  and `curve25519-dalek` 5.1.0. Nothing on the wire changed and no key was reset. One
+  improvement came with it: the new release draws secrets from `getrandom(2)` directly, so the
+  WireGuard handshake's ephemeral key no longer passes through a userspace RNG wrapper, and the
+  carrier dropped its `rand_core` dependency. Recorded in
+  [docs/INCIDENTS.md](docs/INCIDENTS.md) and gated by `tools/test_dalek_advisory_gate.py`.
 - **Post-quantum family diversity.** Anthropic published a galactic quasi-polynomial
   quantum algorithm for search Module-LWE on 30 November 2026. It breaks nothing deployed:
   the result is asymptotic in the ring degree, where ML-KEM and ML-DSA fix the degree at
